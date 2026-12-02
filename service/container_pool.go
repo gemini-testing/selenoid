@@ -2,11 +2,9 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -22,7 +20,6 @@ type ContainerPool struct {
 	docker         *Docker
 	defaultVersion string
 	saveAllLogs    bool
-	androidChrome  bool
 	ctx            context.Context
 	fail           context.CancelCauseFunc
 	slots          []*StartedService
@@ -41,7 +38,6 @@ func StartContainerPool(ctx context.Context, fail context.CancelCauseFunc, manag
 	p := &ContainerPool{
 		docker: docker, defaultVersion: manager.Config.Browsers[caps.Name].Default,
 		saveAllLogs:   docker.SaveAllLogs,
-		androidChrome: caps.Name == "chrome" && strings.EqualFold(docker.Service.PlatformName, "android"),
 		ctx:           ctx, fail: fail, slots: make([]*StartedService, size), idle: make(chan int, size),
 	}
 	docker.SaveAllLogs = false // Capture logs per session, before returning its slot.
@@ -65,16 +61,7 @@ func StartContainerPool(ctx context.Context, fail context.CancelCauseFunc, manag
 func (p *ContainerPool) start() (*StartedService, error) {
 	ctx, cancel := context.WithTimeout(p.ctx, p.docker.StartupTimeout)
 	defer cancel()
-	container, err := p.docker.start(ctx, func(u *url.URL) error { return waitWebDriver(ctx, u, p.androidChrome) }, p.remove)
-	if err != nil {
-		return nil, err
-	}
-	if p.androidChrome {
-		if err := p.docker.resetChrome(ctx, container.Container.ID); err != nil {
-			return nil, errors.Join(err, p.remove(container.Container.ID))
-		}
-	}
-	return container, nil
+	return p.docker.start(ctx, func(u *url.URL) error { return waitForHTTP(ctx, u.String()) }, p.remove)
 }
 
 func (p *ContainerPool) Close() error {
@@ -112,18 +99,6 @@ func (p *ContainerPool) remove(id string) error {
 	}
 }
 
-func (p *ContainerPool) prepare(container *StartedService) error {
-	ctx, cancel := context.WithTimeout(p.ctx, p.docker.SessionDeleteTimeout)
-	defer cancel()
-	if p.androidChrome {
-		if err := p.docker.resetChrome(ctx, container.Container.ID); err != nil {
-			return err
-		}
-	}
-	endpoint := *container.Url
-	return waitWebDriver(ctx, &endpoint, p.androidChrome)
-}
-
 func (p *ContainerPool) release(slot int, sessionErr error) error {
 	p.lifecycle.RLock()
 	defer p.lifecycle.RUnlock()
@@ -132,7 +107,9 @@ func (p *ContainerPool) release(slot int, sessionErr error) error {
 	}
 	container := p.slots[slot]
 	if sessionErr == nil {
-		sessionErr = p.prepare(container)
+		ctx, cancel := context.WithTimeout(p.ctx, p.docker.SessionDeleteTimeout)
+		sessionErr = waitForHTTP(ctx, container.Url.String())
+		cancel()
 	}
 	if sessionErr != nil {
 		log.Printf("[-] [REPLACING_CONTAINER] [%s] [%v]", container.Container.ID, sessionErr)
@@ -154,51 +131,6 @@ func (p *ContainerPool) replace(slot int) error {
 	replacement, err := p.start()
 	p.slots[slot] = replacement
 	return err
-}
-
-func waitWebDriver(ctx context.Context, endpoint *url.URL, androidChrome bool) error {
-	base := *endpoint
-	status := base.JoinPath("status").String()
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, status, nil)
-		if err != nil {
-			return err
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err == nil {
-			var result struct {
-				Value struct {
-					Ready *bool `json:"ready"`
-					Build struct {
-						Version string `json:"version"`
-					} `json:"build"`
-				} `json:"value"`
-			}
-			err = json.NewDecoder(resp.Body).Decode(&result)
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusNotFound && base.Path == "" {
-				base.Path = "/wd/hub"
-				status = base.JoinPath("status").String()
-				continue
-			}
-			// Appium 1.x reports its build version without a W3C ready field.
-			ready := result.Value.Ready
-			if err == nil && resp.StatusCode == http.StatusOK && ((ready != nil && *ready) ||
-				(ready == nil && androidChrome && strings.HasPrefix(result.Value.Build.Version, "1."))) {
-				if endpoint.Path != base.Path {
-					endpoint.Path = base.Path
-				}
-				return nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("waiting for WebDriver %s: %w", status, ctx.Err())
-		case <-ticker.C:
-		}
-	}
 }
 
 type reusedSessionStart func() (*StartedService, error)

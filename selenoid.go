@@ -265,7 +265,7 @@ func create(w http.ResponseWriter, r *http.Request) {
 			jsonerror.SessionNotCreated(err).Encode(w)
 			return
 		}
-		if !reuseContainers && rsp.StatusCode == http.StatusNotFound && u.Path == "" {
+		if rsp.StatusCode == http.StatusNotFound && u.Path == "" {
 			_ = rsp.Body.Close()
 			u.Path = "/wd/hub"
 			continue
