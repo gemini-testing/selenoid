@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,9 @@ import (
 
 	ggr "github.com/aerokube/ggr/config"
 	"github.com/aerokube/selenoid/config"
+	"github.com/aerokube/selenoid/protect"
+	"github.com/aerokube/selenoid/service"
+	"github.com/aerokube/selenoid/session"
 	"github.com/gorilla/websocket"
 	"github.com/mafredri/cdp"
 	"github.com/mafredri/cdp/rpcc"
@@ -325,6 +329,63 @@ func TestSessionWithContentTypeCreatedWdHub(t *testing.T) {
 	assert.Equal(t, queue.Used(), 1)
 	sessions.Remove(sess["sessionId"])
 	queue.Release()
+}
+
+type failedSessionStarter struct {
+	service *service.StartedService
+}
+
+func (s failedSessionStarter) Find(session.Caps, uint64) (service.Starter, bool) {
+	return s, true
+}
+
+func (s failedSessionStarter) StartWithCancel() (*service.StartedService, error) {
+	return s.service, nil
+}
+
+func TestOrdinarySessionFailureReleasesQueueBeforeCleanup(t *testing.T) {
+	oldManager, oldQueue, oldReuse := manager, queue, reuseContainers
+	defer func() { manager, queue, reuseContainers = oldManager, oldQueue, oldReuse }()
+	queue = protect.New(1, false)
+	reuseContainers = false
+
+	driver := httptest.NewServer(HTTPResponse(`{"value":{"error":"unknown error","message":"driver unavailable"}}`, http.StatusInternalServerError))
+	defer driver.Close()
+	endpoint, err := url.Parse(driver.URL)
+	assert.NoError(t, err)
+
+	cleanupStarted, finishCleanup, requestDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	manager = failedSessionStarter{service: &service.StartedService{
+		Url: endpoint,
+		Cancel: func() {
+			close(cleanupStarted)
+			<-finishCleanup
+		},
+	}}
+	go func() {
+		defer close(requestDone)
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/session", strings.NewReader(`{}`))
+		queue.Protect(create)(httptest.NewRecorder(), req)
+	}()
+	defer func() {
+		close(finishCleanup)
+		<-requestDone
+	}()
+
+	select {
+	case <-cleanupStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("failed session did not start cleanup")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/session", nil)
+	req.Header.Set("X-Selenoid-No-Wait", "1")
+	resp := httptest.NewRecorder()
+	queue.Protect(func(w http.ResponseWriter, _ *http.Request) {
+		queue.Drop()
+		w.WriteHeader(http.StatusNoContent)
+	})(resp, req)
+	assert.Equal(t, http.StatusNoContent, resp.Code)
 }
 
 func TestSessionFailedAfterTimeout(t *testing.T) {
