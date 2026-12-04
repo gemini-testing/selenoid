@@ -35,6 +35,8 @@ The following flags are supported by `selenoid` command:
     Containers memory limit e.g. 128m or 1g
 -retry-count int
     New session attempts retry count (default 1)
+-reuse-containers
+    Start and reuse one Docker container per slot (default false)
 -save-all-logs
     Whether to save all logs without considering capabilities
 -service-startup-timeout duration
@@ -96,3 +98,66 @@ The following flags are supported by `selenoid` command when compiled with S3 su
 -s3-secret-key string
     S3 secret key
 ```
+=== Reusing WebDriver containers
+
+By default Selenoid starts a container when a session is requested and removes
+it when the session ends. Enable the pool at startup:
+
+[source,bash]
+----
+selenoid -conf browsers.json -reuse-containers -limit 2
+----
+
+With this command Selenoid starts two containers in parallel and waits for both
+WebDriver endpoints to report readiness at `<path>/status` before listening.
+The pool requires Docker, a positive `-limit`, and exactly one browser with
+one version and one Docker image in `browsers.json`. An invalid configuration
+causes a startup error. If a slot fails to start, Selenoid cleans up the pool
+and exits.
+
+Each active session has exclusive use of one container. Each POST creates a
+new WebDriver session. DELETE ends that session and returns the prepared
+container to the pool. The driver must support sequential sessions. Selenoid
+removes the containers on shutdown.
+
+On Android, the guest and its installed applications persist between sessions.
+The image and the driver handle application reset. Selenoid checks that Android
+Package Manager responds after each Android session. The image must provide ADB
+and one connected emulator for this check. For an x86 Linux
+Docker host, `"kvm": true` passes only the KVM device for hardware acceleration
+when running with `-disable-privileged`.
+
+[source,json]
+----
+{
+  "chrome": {
+    "default": "phone-101.1",
+    "versions": {
+      "phone-101.1": {
+        "image": "your-android-chrome-image",
+        "platformName": "Android",
+        "kvm": true,
+        "port": "4723",
+        "path": "/wd/hub",
+        "env": ["VERBOSE=1"]
+      }
+    }
+  }
+}
+----
+
+Set the startup timeout to cover the time the driver needs to become ready.
+Set container environment variables in the browser configuration before
+startup. A session can request matching variables. Pooled browsers start with
+video output enabled so that their display is ready.
+Each session with `enableVideo: true` starts its own recorder and stops it before
+returning the slot. Normal video naming, size, frame rate and codec options apply.
+Sessions without video use the same pool without starting a recorder.
+VNC and changes to the browser screen resolution are unsupported.
+Session log files contain output from the current session. Live container log
+streaming is disabled for reused containers. Use one trusted workload per instance.
+
+If session creation, deletion or preparation for reuse fails, Selenoid replaces
+the affected container before returning its slot. If replacement fails, that
+slot stays unavailable while Selenoid retries with backoff. Other slots remain
+available. Restart Selenoid to load changes to the pool configuration.

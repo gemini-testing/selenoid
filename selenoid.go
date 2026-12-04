@@ -206,7 +206,46 @@ func create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := startedService.Url
-	cancel := startedService.Cancel
+	var stopVideo func() error
+	var recorderErr, videoFileErr error
+	cancel := func() {
+		if stopVideo != nil {
+			recorderErr = stopVideo()
+			if recorderErr != nil {
+				_ = os.Remove(filepath.Join(videoOutputDir, caps.VideoName))
+			}
+		}
+		startedService.Cancel()
+	}
+	created, webdriverAttempted := false, false
+	defer func() {
+		if created {
+			return
+		}
+		if startedService.ReleaseContainer == nil {
+			queue.Drop()
+			cancel()
+			return
+		}
+		cancel()
+		if startedService.RecordVideo != nil && caps.Video {
+			_ = os.Remove(filepath.Join(videoOutputDir, caps.VideoName))
+		}
+		var reason error
+		if webdriverAttempted {
+			reason = errors.New("could not confirm WebDriver session creation")
+		}
+		_ = startedService.ReleaseContainer(reason, queue.Drop)
+	}()
+	if caps.Video && startedService.RecordVideo != nil {
+		ctx, done := context.WithTimeout(r.Context(), serviceStartupTimeout)
+		stopVideo, err = startedService.RecordVideo(ctx, requestId, caps)
+		done()
+		if err != nil {
+			jsonerror.SessionNotCreated(err).Encode(w)
+			return
+		}
+	}
 	host := "localhost"
 	if startedService.Origin != "" {
 		host = startedService.Origin
@@ -214,6 +253,7 @@ func create(w http.ResponseWriter, r *http.Request) {
 
 	var resp *http.Response
 	i := 1
+	webdriverAttempted = true
 	for ; ; i++ {
 		r.URL.Host, r.URL.Path = u.Host, path.Join(u.Path, r.URL.Path)
 		newBody := removeSelenoidOptions(body)
@@ -235,7 +275,7 @@ func create(w http.ResponseWriter, r *http.Request) {
 			switch ctx.Err() {
 			case context.DeadlineExceeded:
 				log.Printf("[%d] [SESSION_ATTEMPT_TIMED_OUT] [%s]", requestId, newSessionAttemptTimeout)
-				if i < retryCount {
+				if !reuseContainers && i < retryCount {
 					continue
 				}
 				err := fmt.Errorf("New session attempts retry count exceeded")
@@ -244,8 +284,6 @@ func create(w http.ResponseWriter, r *http.Request) {
 			case context.Canceled:
 				log.Printf("[%d] [CLIENT_DISCONNECTED] [%s] [%s] [%.2fs]", requestId, user, remote, info.SecondsSince(sessionStartTime))
 			}
-			queue.Drop()
-			cancel()
 			return
 		default:
 		}
@@ -255,11 +293,10 @@ func create(w http.ResponseWriter, r *http.Request) {
 			}
 			log.Printf("[%d] [SESSION_FAILED] [%s] [%s]", requestId, u.String(), err)
 			jsonerror.SessionNotCreated(err).Encode(w)
-			queue.Drop()
-			cancel()
 			return
 		}
 		if rsp.StatusCode == http.StatusNotFound && u.Path == "" {
+			_ = rsp.Body.Close()
 			u.Path = "/wd/hub"
 			continue
 		}
@@ -291,16 +328,12 @@ func create(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(resp.Body)
 		if err != nil {
 			log.Printf("[%d] [ERROR_READING_RESPONSE] [%v]", requestId, err)
-			queue.Drop()
-			cancel()
 			w.WriteHeader(resp.StatusCode)
 			return
 		}
 		newBody, sessionId, err := processBody(body, r.Host)
 		if err != nil {
 			log.Printf("[%d] [ERROR_PROCESSING_RESPONSE] [%v]", requestId, err)
-			queue.Drop()
-			cancel()
 			w.WriteHeader(resp.StatusCode)
 			return
 		}
@@ -312,8 +345,6 @@ func create(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.ID == "" {
 		log.Printf("[%d] [SESSION_FAILED] [%s] [%s]", requestId, u.String(), resp.Status)
-		queue.Drop()
-		cancel()
 		return
 	}
 	sess := &session.Session{
@@ -336,7 +367,7 @@ func create(w http.ResponseWriter, r *http.Request) {
 			SessionId: sessionId,
 			Session:   sess,
 		}
-		if caps.Video && !disableDocker {
+		if caps.Video && !disableDocker && recorderErr == nil {
 			oldVideoName := filepath.Join(videoOutputDir, caps.VideoName)
 			if finalVideoName == "" {
 				finalVideoName = sessionId + videoFileExtension
@@ -345,6 +376,7 @@ func create(w http.ResponseWriter, r *http.Request) {
 			newVideoName := filepath.Join(videoOutputDir, finalVideoName)
 			err := os.Rename(oldVideoName, newVideoName)
 			if err != nil {
+				videoFileErr = fmt.Errorf("could not save video for session %s", s.ID)
 				log.Printf("[%d] [VIDEO_ERROR] [%s]", requestId, fmt.Sprintf("Failed to rename %s to %s: %v", oldVideoName, newVideoName, err))
 			} else {
 				createdFile := event.CreatedFile{
@@ -379,8 +411,16 @@ func create(w http.ResponseWriter, r *http.Request) {
 		event.SessionStopped(event.StoppedSession{Event: e})
 	}
 	sess.Cancel = cancelAndRenameFiles
+	if reuseContainers {
+		sess.ReleaseContainer = func(reason error, capacityReleased func()) error {
+			releaseErr := startedService.ReleaseContainer(reason, capacityReleased)
+			return errors.Join(recorderErr, videoFileErr, releaseErr)
+		}
+		sess.Lifetime, sess.End = context.WithCancel(context.Background())
+	}
 	sessions.Put(s.ID, sess)
 	queue.Create()
+	created = true
 	log.Printf("[%d] [SESSION_CREATED] [%s] [%d] [%.2fs]", requestId, s.ID, i, info.SecondsSince(sessionStartTime))
 }
 
@@ -568,6 +608,34 @@ func generateRandomFileName(extension string) string {
 const vendorPrefix = "aerokube"
 
 func proxy(w http.ResponseWriter, r *http.Request) {
+	if !reuseContainers {
+		forwardWebDriver(w, r)
+		return
+	}
+	resource := strings.TrimPrefix(strings.TrimSuffix(r.URL.Path, slash), "/session/")
+	id, _, command := strings.Cut(resource, slash)
+	if !command && r.Method == http.MethodDelete {
+		deleteReusableSession(w, id)
+		return
+	}
+	s, ok := sessions.Get(id)
+	if !ok {
+		jsonerror.InvalidSessionID(errors.New("unknown session")).Encode(w)
+		return
+	}
+	r, finish := trackSessionCommand(s, r)
+	if r == nil {
+		jsonerror.InvalidSessionID(errors.New("session is ending")).Encode(w)
+		return
+	}
+
+	confirmed := false
+	defer func() { finish(confirmed) }()
+	confirmed = forwardWebDriver(w, r) == nil
+}
+
+func forwardWebDriver(w http.ResponseWriter, r *http.Request) error {
+	var forwardErr error
 	done := make(chan func())
 	go func() {
 		(<-done)()
@@ -594,6 +662,10 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 				}
 				sess.Lock.Lock()
 				defer sess.Lock.Unlock()
+				if sess.Lifetime != nil && sess.Lifetime.Err() != nil {
+					r.URL.Path = paths.Error
+					return
+				}
 				select {
 				case <-sess.TimeoutCh:
 				default:
@@ -630,8 +702,12 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 			}
 			r.URL.Path = paths.Error
 		},
-		ErrorHandler: defaultErrorHandler(requestId),
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			forwardErr = err
+			defaultErrorHandler(requestId)(w, r, err)
+		},
 	}).ServeHTTP(w, r)
+	return forwardErr
 }
 
 func defaultErrorHandler(requestId uint64) func(http.ResponseWriter, *http.Request, error) {
@@ -652,15 +728,33 @@ func reverseProxy(hostFn func(sess *session.Session) string, opts ReverseProxyOp
 
 		sess, ok := sessions.Get(sid)
 		if ok {
-			select {
-			case <-sess.TimeoutCh:
-			default:
-				close(sess.TimeoutCh)
+			r, finish := trackSessionCommand(sess, r)
+			if r == nil {
+				jsonerror.InvalidSessionID(errors.New("session ended")).Encode(w)
+				return
 			}
-			sess.TimeoutCh = onTimeout(sess.Timeout, func() {
-				request{r}.session(sid).Delete(requestId)
-			})
+			confirmed := false
+			defer func() { finish(confirmed) }()
+			renew := func() bool {
+				sess.Lock.Lock()
+				defer sess.Lock.Unlock()
+				if !sessions.Ensure(sid, sess) || (sess.Lifetime != nil && sess.Lifetime.Err() != nil) {
+					return false
+				}
+				select {
+				case <-sess.TimeoutCh:
+				default:
+					close(sess.TimeoutCh)
+				}
+				sess.TimeoutCh = onTimeout(sess.Timeout, func() { request{r}.session(sid).Delete(requestId) })
+				return true
+			}
+			if !renew() {
+				jsonerror.InvalidSessionID(errors.New("session ended")).Encode(w)
+				return
+			}
 			webSocketsDoneChannel := make(chan struct{})
+			defer close(webSocketsDoneChannel)
 			// Launch goroutine to update timeout timer once in "timeout / 2"
 			// It will keep session, as long as cdp/vnc connection is established
 			go func() {
@@ -669,19 +763,15 @@ func reverseProxy(hostFn func(sess *session.Session) string, opts ReverseProxyOp
 				for {
 					select {
 					case <-ticker.C:
-						select {
-						case <-sess.TimeoutCh:
-						default:
-							close(sess.TimeoutCh)
+						if !renew() {
+							return
 						}
-						sess.TimeoutCh = onTimeout(sess.Timeout, func() {
-							request{r}.session(sid).Delete(requestId)
-						})
 					case <-webSocketsDoneChannel:
 						return
 					}
 				}
 			}()
+			failed := false
 			(&httputil.ReverseProxy{
 				Director: func(r *http.Request) {
 					r.URL.Scheme = "http"
@@ -689,11 +779,12 @@ func reverseProxy(hostFn func(sess *session.Session) string, opts ReverseProxyOp
 					r.URL.Path = remainingPath
 					log.Printf("[%d] [%s] [%s] [%s]", requestId, opts.status, sid, remainingPath)
 				},
-				ErrorHandler: defaultErrorHandler(requestId),
+				ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+					failed = true
+					defaultErrorHandler(requestId)(w, r, err)
+				},
 			}).ServeHTTP(w, r)
-
-			// Stops updating session timeout timer, when request connection is closed
-			close(webSocketsDoneChannel)
+			confirmed = !failed
 		} else {
 			jsonerror.InvalidSessionID(fmt.Errorf("unknown session %s", sid)).Encode(w)
 			log.Printf("[%d] [SESSION_NOT_FOUND] [%s]", requestId, sid)
@@ -836,7 +927,7 @@ func streamLogs(wsconn *websocket.Conn) {
 	requestId := serial()
 	sid, _ := splitRequestPath(wsconn.Request().URL.Path)
 	sess, ok := sessions.Get(sid)
-	if ok && sess.Container != nil {
+	if ok && sess.Container != nil && sess.Lifetime == nil {
 		log.Printf("[%d] [CONTAINER_LOGS] [%s]", requestId, sess.Container.ID)
 		r, err := cli.ContainerLogs(wsconn.Request().Context(), sess.Container.ID, container.LogsOptions{
 			ShowStdout: true,
@@ -859,6 +950,9 @@ func streamLogs(wsconn *websocket.Conn) {
 func status(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	ready := limit > sessions.Len()
+	if reuseContainers {
+		ready = queue.HasCapacity()
+	}
 	_ = json.NewEncoder(w).Encode(
 		map[string]interface{}{
 			"value": map[string]interface{}{
@@ -879,7 +973,9 @@ func wsdriverRoute(w http.ResponseWriter, r *http.Request) {
 	if ok {
 		var sessionUrl = request{r}.session(sid).url()
 		var isSessionAliveFn = func() bool {
-			if !sessions.Ensure(sid, sess) {
+			sess.Lock.Lock()
+			defer sess.Lock.Unlock()
+			if !sessions.Ensure(sid, sess) || (sess.Lifetime != nil && sess.Lifetime.Err() != nil) {
 				return false
 			}
 			select {
