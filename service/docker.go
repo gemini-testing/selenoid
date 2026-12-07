@@ -21,6 +21,7 @@ import (
 	ctr "github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/strslice"
+	"github.com/docker/docker/api/types/versions"
 	"github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-connections/nat"
@@ -610,24 +611,28 @@ func stopVideoContainer(parent context.Context, cli *client.Client, requestId ui
 	if err == nil {
 		waited, failed := cli.ContainerWait(ctx, id, ctr.WaitConditionNotRunning)
 		select {
-		case <-waited:
+		case result := <-waited:
+			if result.Error != nil {
+				err = fmt.Errorf("wait for video recorder: %s", result.Error.Message)
+			}
 		case err = <-failed:
 		case <-ctx.Done():
 			err = ctx.Err()
 		}
 	}
-	// The recorder has AutoRemove enabled. After it exits, a second removal can
-	// conflict with the daemon even though ffmpeg has already closed the file.
-	if err == nil || client.IsErrNotFound(err) {
-		log.Printf("[%d] [STOPPED_VIDEO_CONTAINER] [%s]", requestId, id)
-		return true, nil
+	// The Docker SDK disables AutoRemove below API 1.25. On newer APIs, an
+	// explicit removal can conflict with the daemon's automatic cleanup.
+	if !client.IsErrNotFound(err) && (err != nil || versions.LessThan(cli.ClientVersion(), "1.25")) {
+		cleanup, done := context.WithTimeout(context.Background(), env.SessionDeleteTimeout)
+		defer done()
+		cleanupErr := removeContainer(cleanup, cli, requestId, id, env)
+		if stopErr := errors.Join(err, cleanupErr); stopErr != nil {
+			log.Printf("[%d] [FAILED_TO_STOP_VIDEO_CONTAINER] [%s] [%v]", requestId, id, stopErr)
+			return cleanupErr == nil, stopErr
+		}
 	}
-	cleanup, done := context.WithTimeout(context.Background(), env.SessionDeleteTimeout)
-	defer done()
-	cleanupErr := removeContainer(cleanup, cli, requestId, id, env)
-	err = errors.Join(err, cleanupErr)
-	log.Printf("[%d] [FAILED_TO_STOP_VIDEO_CONTAINER] [%s] [%v]", requestId, id, err)
-	return cleanupErr == nil, err
+	log.Printf("[%d] [STOPPED_VIDEO_CONTAINER] [%s]", requestId, id)
+	return true, nil
 }
 
 func removeContainer(ctx context.Context, cli *client.Client, requestId uint64, id string, env Environment) error {
