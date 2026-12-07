@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -59,7 +58,7 @@ func TestPooledVideoFollowsEachSession(t *testing.T) {
 				}
 			}
 		} else if !slices.Contains(c.Env, "ENABLE_VIDEO=true") {
-			t.Error("pooled browser started without a display")
+			t.Error("browser env did not include the configured ENABLE_VIDEO=true")
 		}
 		w.WriteHeader(http.StatusCreated)
 		fmt.Fprintf(w, `{"Id":"%s"}`, id)
@@ -84,8 +83,8 @@ func TestPooledVideoFollowsEachSession(t *testing.T) {
 	env := testEnvironment()
 	env.SessionDeleteTimeout = time.Second
 	cfg := testConfig(env)
-	ctx, cancel := context.WithCancelCause(context.Background())
-	pool, err := service.StartContainerPool(ctx, cancel, &service.DefaultManager{Environment: env, Config: cfg, Client: cli}, session.Caps{Name: "firefox", Version: "33.0"}, 1)
+	cfg.Browsers["firefox"].Versions["33.0"].Env = []string{"ENABLE_VIDEO=true"}
+	pool, err := service.StartContainerPool(t.Context(), &service.DefaultManager{Environment: env, Config: cfg, Client: cli}, session.Caps{Name: "firefox", Version: "33.0"}, 1)
 	require.NoError(t, err)
 	defer pool.Close()
 	manager = pool
@@ -158,6 +157,9 @@ func TestPoolRecoversFromRecorderFailures(t *testing.T) {
 				if c.Image != "aerokube/video-recorder" {
 					id = "e90e34656806"
 					browserCreates.Add(1)
+					if slices.Contains(c.Env, "ENABLE_VIDEO=true") {
+						t.Error("browser env included ENABLE_VIDEO=true without a browser setting")
+					}
 				} else if failAt == "create" {
 					http.Error(w, "recorder unavailable", http.StatusServiceUnavailable)
 					return
@@ -197,8 +199,7 @@ func TestPoolRecoversFromRecorderFailures(t *testing.T) {
 			defer updateMux(testMux())
 			env := testEnvironment()
 			env.SessionDeleteTimeout = time.Second
-			ctx, cancel := context.WithCancelCause(context.Background())
-			pool, err := service.StartContainerPool(ctx, cancel, &service.DefaultManager{Environment: env, Config: testConfig(env), Client: cli}, session.Caps{Name: "firefox", Version: "33.0"}, 1)
+			pool, err := service.StartContainerPool(t.Context(), &service.DefaultManager{Environment: env, Config: testConfig(env), Client: cli}, session.Caps{Name: "firefox", Version: "33.0"}, 1)
 			require.NoError(t, err)
 			defer pool.Close()
 			manager = pool

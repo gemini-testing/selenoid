@@ -41,9 +41,9 @@ func TestPoolRecoversAfterReadinessAndReplacementFail(t *testing.T) {
 	cli, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithVersion("1.41"), client.WithHTTPClient(server.Client()))
 	require.NoError(t, err)
 	defer cli.Close()
-	ctx, cancel := context.WithCancelCause(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	pool := &ContainerPool{
-		ctx: ctx, fail: cancel, idle: make(chan int, 2),
+		ctx: ctx, cancel: cancel, idle: make(chan int, 2),
 		docker: &Docker{
 			Client: cli, LogConfig: &ctr.LogConfig{},
 			ServiceBase: ServiceBase{Service: &config.Browser{Image: "test-browser", Port: endpoint.Port()}},
@@ -54,7 +54,7 @@ func TestPoolRecoversAfterReadinessAndReplacementFail(t *testing.T) {
 			{Url: endpoint, Container: &session.Container{ID: "healthy"}},
 		},
 	}
-	defer func() { cancel(nil); pool.repairs.Wait() }()
+	defer func() { cancel(); pool.repairs.Wait() }()
 	pool.idle <- 1
 	released := make(chan struct{})
 	err = pool.release(0, nil, func() { close(released) })
@@ -124,8 +124,8 @@ func TestPoolRetainsContainerWhenStartAndCleanupFail(t *testing.T) {
 			cli, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithVersion("1.41"), client.WithHTTPClient(server.Client()))
 			require.NoError(t, err)
 			defer cli.Close()
-			ctx, cancel := context.WithCancelCause(context.Background())
-			defer cancel(nil)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			cfg := config.NewConfig()
 			cfg.Browsers["chrome"] = config.Versions{Versions: map[string]*config.Browser{
 				"123": {Image: "test-browser", Port: endpoint.Port()},
@@ -135,14 +135,15 @@ func TestPoolRetainsContainerWhenStartAndCleanupFail(t *testing.T) {
 			caps := session.Caps{Name: "chrome", Version: "123"}
 
 			if name == "startup" {
-				pool, err := StartContainerPool(ctx, cancel, manager, caps, 1)
+				pool, err := StartContainerPool(ctx, manager, caps, 1)
 				require.ErrorContains(t, err, "start container")
 				require.Nil(t, pool)
+				require.NoError(t, ctx.Err(), "pool cleanup canceled the caller's context")
 				require.Equal(t, int32(1), creates.Load())
 			} else {
 				starter, ok := manager.Find(caps, 0)
 				require.True(t, ok)
-				pool := &ContainerPool{ctx: ctx, fail: cancel, docker: starter.(*Docker), slots: make([]*StartedService, 1)}
+				pool := &ContainerPool{ctx: ctx, cancel: cancel, docker: starter.(*Docker), slots: make([]*StartedService, 1)}
 				defer func() { require.NoError(t, pool.Close()) }()
 				require.ErrorContains(t, pool.replace(0), "start container")
 				require.NoError(t, pool.replace(0))

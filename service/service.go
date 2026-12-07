@@ -106,17 +106,10 @@ func (m *DefaultManager) Find(caps session.Caps, requestId uint64) (Starter, boo
 func wait(u string, t time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), t)
 	defer cancel()
-	if err := waitForHTTP(ctx, u); err != nil {
-		return fmt.Errorf("%s does not respond in %v: %w", u, t, err)
-	}
-	return nil
-}
-
-func waitForHTTP(ctx context.Context, endpoint string) error {
 	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodHead, endpoint, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
 		if err != nil {
-			return err
+			return fmt.Errorf("%s does not respond in %v: %w", u, t, err)
 		}
 		req.Close = true
 		resp, err := http.DefaultClient.Do(req)
@@ -128,7 +121,7 @@ func waitForHTTP(ctx context.Context, endpoint string) error {
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return fmt.Errorf("%s does not respond in %v: %w", u, t, ctx.Err())
 		case <-time.After(50 * time.Millisecond):
 		}
 	}

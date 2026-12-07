@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -93,16 +92,23 @@ type portConfig struct {
 	ExposedPorts   map[nat.Port]struct{}
 }
 
+type containerStartMode uint8
+
+const (
+	startForSession containerStartMode = iota
+	startForPool
+)
+
 // StartWithCancel - Starter interface implementation
 func (d *Docker) StartWithCancel() (*StartedService, error) {
-	return d.start(context.Background(), false, func(u *url.URL) error {
+	return d.start(context.Background(), startForSession, func(u *url.URL) error {
 		return wait(u.String(), d.StartupTimeout)
 	}, func(id string) error {
 		return removeContainer(context.Background(), d.Client, d.RequestId, id, d.Environment)
 	})
 }
 
-func (d *Docker) start(ctx context.Context, pooled bool, ready func(*url.URL) error, remove func(string) error) (*StartedService, error) {
+func (d *Docker) start(ctx context.Context, mode containerStartMode, ready func(*url.URL) error, remove func(string) error) (*StartedService, error) {
 	portConfig, err := getPortConfig(d.Service, d.Caps, d.Environment)
 	if err != nil {
 		return nil, fmt.Errorf("configuring ports: %v", err)
@@ -138,9 +144,6 @@ func (d *Docker) start(ctx context.Context, pooled bool, ready func(*url.URL) er
 		},
 		ExtraHosts: getExtraHosts(d.Service, d.Caps),
 	}
-	if d.Service.KVM && !d.Privileged {
-		hostConfig.Devices = []ctr.DeviceMapping{{PathOnHost: "/dev/kvm", PathInContainer: "/dev/kvm", CgroupPermissions: "rw"}}
-	}
 	hostConfig.PublishAllPorts = d.Service.PublishAllPorts
 	if len(d.Caps.DNSServers) > 0 {
 		hostConfig.DNS = d.Caps.DNSServers
@@ -158,15 +161,9 @@ func (d *Docker) start(ctx context.Context, pooled bool, ready func(*url.URL) er
 		hostConfig.PidMode = ctr.PidMode(d.Environment.PidMode)
 	}
 	cl := d.Client
-	env := getEnv(d.ServiceBase, d.Caps)
-	if pooled {
-		// Android decides whether to open its display only at process startup.
-		env = slices.DeleteFunc(env, func(v string) bool { return strings.HasPrefix(v, "ENABLE_VIDEO=") })
-		env = append(env, "ENABLE_VIDEO=true")
-	}
 	cfg := &ctr.Config{
 		Image:        image.(string),
-		Env:          env,
+		Env:          getEnv(d.ServiceBase, d.Caps),
 		ExposedPorts: portConfig.ExposedPorts,
 		Labels:       getLabels(d.Service, d.Caps),
 	}
@@ -185,7 +182,7 @@ func (d *Docker) start(ctx context.Context, pooled bool, ready func(*url.URL) er
 	browserContainerId := container.ID
 	cleanupFailedStart := func(startErr error) (*StartedService, error) {
 		cleanupErr := remove(browserContainerId)
-		if pooled && cleanupErr != nil {
+		if mode == startForPool && cleanupErr != nil {
 			// The pool keeps ownership until it can confirm removal.
 			return &StartedService{Container: &session.Container{ID: browserContainerId}}, errors.Join(startErr, cleanupErr)
 		}
@@ -213,11 +210,6 @@ func (d *Docker) start(ctx context.Context, pooled bool, ready func(*url.URL) er
 	if err != nil {
 		return cleanupFailedStart(fmt.Errorf("inspect container %s: %w", browserContainerId, err))
 	}
-	// _, ok := stat.NetworkSettings.Ports[selenium]
-	// if !ok {
-	// 	removeContainer(context.Background(), cl, requestId, browserContainerId, d.Environment)
-	// 	return nil, fmt.Errorf("no bindings available for %v", selenium)
-	// }
 	servicePort := d.Service.Port
 	pc := map[string]nat.Port{
 		servicePort:      selenium,
@@ -266,19 +258,20 @@ func (d *Docker) start(ctx context.Context, pooled bool, ready func(*url.URL) er
 		},
 		HostPort: hostPort,
 		Origin:   origin,
-		Cancel: func() {
-			if videoContainerId != "" {
-				stopVideoContainer(ctx, cl, requestId, videoContainerId, d.Environment)
-			}
-			defer remove(browserContainerId)
-			if d.LogOutputDir != "" && (d.SaveAllLogs || d.Log) {
-				d.copyLogs(ctx, requestId, browserContainerId, d.LogName, "")
-			}
-		},
 	}
-	if pooled {
+	if mode == startForPool {
 		s.startRecorder = func(ctx context.Context, requestID uint64, caps session.Caps) (string, error) {
 			return startVideoContainer(ctx, cl, requestID, stat, d.Environment, d.ServiceBase, caps)
+		}
+		return &s, nil
+	}
+	s.Cancel = func() {
+		if videoContainerId != "" {
+			stopVideoContainer(ctx, cl, requestId, videoContainerId, d.Environment)
+		}
+		defer remove(browserContainerId)
+		if d.LogOutputDir != "" && (d.SaveAllLogs || d.Log) {
+			d.copyLogs(ctx, requestId, browserContainerId, d.LogName, "")
 		}
 	}
 	return &s, nil

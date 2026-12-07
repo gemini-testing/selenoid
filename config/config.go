@@ -51,8 +51,6 @@ type State struct {
 // Browser configuration
 type Browser struct {
 	Image           interface{}       `json:"image"`
-	PlatformName    string            `json:"platformName,omitempty"`
-	KVM             bool              `json:"kvm,omitempty"`
 	Port            string            `json:"port"`
 	Path            string            `json:"path"`
 	Tmpfs           map[string]string `json:"tmpfs,omitempty"`

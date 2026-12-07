@@ -22,7 +22,7 @@ type ContainerPool struct {
 	docker         *Docker
 	defaultVersion string
 	ctx            context.Context
-	fail           context.CancelCauseFunc
+	cancel         context.CancelFunc
 	slots          []*StartedService
 	idle           chan int
 	// Each checked-out slot has one owner. Close waits for any replacements.
@@ -30,18 +30,19 @@ type ContainerPool struct {
 	repairs   sync.WaitGroup
 }
 
-func StartContainerPool(ctx context.Context, fail context.CancelCauseFunc, manager *DefaultManager, caps session.Caps, size int) (*ContainerPool, error) {
+func StartContainerPool(parent context.Context, manager *DefaultManager, caps session.Caps, size int) (*ContainerPool, error) {
 	caps.ScreenResolution = "1920x1080x24"
 	starter, ok := manager.Find(caps, 0)
 	docker, isDocker := starter.(*Docker)
 	if !ok || !isDocker || size < 1 {
 		return nil, errors.New("expected a Docker browser and a positive pool size")
 	}
+	ctx, cancel := context.WithCancel(parent)
 	p := &ContainerPool{
 		docker:         docker,
 		defaultVersion: manager.Config.Browsers[caps.Name].Default,
 		ctx:            ctx,
-		fail:           fail,
+		cancel:         cancel,
 		slots:          make([]*StartedService, size),
 		idle:           make(chan int, size),
 	}
@@ -65,11 +66,11 @@ func StartContainerPool(ctx context.Context, fail context.CancelCauseFunc, manag
 func (p *ContainerPool) start() (*StartedService, error) {
 	ctx, cancel := context.WithTimeout(p.ctx, p.docker.StartupTimeout)
 	defer cancel()
-	return p.docker.start(ctx, true, func(u *url.URL) error { return waitWebDriver(ctx, u) }, p.remove)
+	return p.docker.start(ctx, startForPool, func(u *url.URL) error { return waitWebDriver(ctx, u) }, p.remove)
 }
 
 func (p *ContainerPool) Close() error {
-	p.fail(nil)
+	p.cancel()
 	p.lifecycle.Lock()
 	defer p.lifecycle.Unlock()
 	p.repairs.Wait()
@@ -258,25 +259,10 @@ type reusedSessionStart func() (*StartedService, error)
 func (start reusedSessionStart) StartWithCancel() (*StartedService, error) { return start() }
 
 func (p *ContainerPool) Find(caps session.Caps, requestID uint64) (Starter, bool) {
-	version := caps.Version
-	if version == "" {
-		version = p.defaultVersion
-	}
-	if caps.BrowserName() != p.docker.Name || version == "" || !strings.HasPrefix(p.docker.Version, version) ||
-		(p.docker.Service.PlatformName != "" && caps.Platform != "" && !strings.EqualFold(caps.Platform, p.docker.Service.PlatformName)) {
+	if !p.matchesBrowser(caps) || !p.acceptsContainerOptions(caps) {
 		return nil, false
 	}
-	if caps.ScreenResolution != p.docker.ScreenResolution || caps.VNC ||
-		caps.Skin != "" || caps.TimeZone != "" || caps.ContainerHostname != "" ||
-		len(caps.ApplicationContainers) > 0 || len(caps.AdditionalNetworks) > 0 || len(caps.HostsEntries) > 0 ||
-		len(caps.DNSServers) > 0 || len(caps.Labels) > 0 {
-		return nil, false
-	}
-	for _, env := range caps.Env {
-		if !slices.Contains(p.docker.Service.Env, env) {
-			return nil, false
-		}
-	}
+
 	return reusedSessionStart(func() (*StartedService, error) {
 		var slot int
 		select {
@@ -307,4 +293,36 @@ func (p *ContainerPool) Find(caps session.Caps, requestID uint64) (Starter, bool
 		}
 		return &s, nil
 	}), true
+}
+
+// Match the pool's single browser version using the default and prefix rules from Config.Find.
+// The session handler has already normalized browserVersion.
+func (p *ContainerPool) matchesBrowser(caps session.Caps) bool {
+	version := caps.Version
+	if version == "" {
+		version = p.defaultVersion
+	}
+	return caps.BrowserName() == p.docker.Name && version != "" && strings.HasPrefix(p.docker.Version, version)
+}
+
+// The pool fixes the screen size and Docker settings at startup, with VNC disabled.
+// A session may request env entries that are already present in the browser config.
+func (p *ContainerPool) acceptsContainerOptions(caps session.Caps) bool {
+	if caps.ScreenResolution != p.docker.ScreenResolution || caps.VNC {
+		return false
+	}
+	if caps.Skin != "" || caps.TimeZone != "" || caps.ContainerHostname != "" || len(caps.Labels) > 0 {
+		return false
+	}
+	if len(caps.ApplicationContainers) > 0 || len(caps.AdditionalNetworks) > 0 ||
+		len(caps.HostsEntries) > 0 || len(caps.DNSServers) > 0 {
+		return false
+	}
+
+	for _, env := range caps.Env {
+		if !slices.Contains(p.docker.Service.Env, env) {
+			return false
+		}
+	}
+	return true
 }

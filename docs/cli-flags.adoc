@@ -22,7 +22,7 @@ The following flags are supported by `selenoid` command:
 -graceful-period duration
     graceful shutdown period in time.Duration format, e.g. 300s or 500ms (default 5m0s)
 -limit int
-    Simultaneous container runs (default 5)
+    Maximum concurrent sessions (pool size with -reuse-containers) (default 5)
 -listen string
     Network address to accept connections (default ":4444")
 -log-conf string
@@ -36,7 +36,7 @@ The following flags are supported by `selenoid` command:
 -retry-count int
     New session attempts retry count (default 1)
 -reuse-containers
-    Start and reuse one Docker container per slot (default false)
+    Prestart a pool of reusable Docker containers sized by -limit (default false)
 -save-all-logs
     Whether to save all logs without considering capabilities
 -service-startup-timeout duration
@@ -122,9 +122,7 @@ pool. The driver must support sequential sessions. Selenoid removes the
 containers on shutdown.
 
 On Android, the guest and its installed applications persist between sessions.
-The image and the driver handle application reset. For an x86 Linux Docker
-host, `"kvm": true` passes only the KVM device for hardware acceleration when
-running with `-disable-privileged`.
+The image and the driver handle application reset.
 
 [source,json]
 ----
@@ -134,11 +132,9 @@ running with `-disable-privileged`.
     "versions": {
       "phone-101.1": {
         "image": "your-android-chrome-image",
-        "platformName": "Android",
-        "kvm": true,
         "port": "4723",
         "path": "/wd/hub",
-        "env": ["VERBOSE=1"]
+        "env": ["VERBOSE=1", "ENABLE_VIDEO=true"]
       }
     }
   }
@@ -147,8 +143,9 @@ running with `-disable-privileged`.
 
 Set the startup timeout to cover the time the driver needs to become ready.
 Set container environment variables in the browser configuration before
-startup. A session can request matching variables. Pooled browsers start with
-video output enabled so that their display is ready.
+startup. A session can request matching variables. For Android images that
+use `ENABLE_VIDEO` to open the emulator window, set `ENABLE_VIDEO=true` in
+the browser's `env` before starting the pool.
 Each session with `enableVideo: true` starts its own recorder and stops it before
 returning the slot. Normal video naming, size, frame rate and codec options apply.
 Sessions without video use the same pool without starting a recorder.

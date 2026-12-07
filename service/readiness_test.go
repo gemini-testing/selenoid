@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aerokube/selenoid/config"
 	"github.com/aerokube/selenoid/session"
 	"github.com/docker/docker/client"
 	"github.com/stretchr/testify/require"
@@ -46,7 +45,6 @@ func TestPoolReleaseWaitsForReadyDriver(t *testing.T) {
 	pool := &ContainerPool{
 		ctx: ctx,
 		docker: &Docker{
-			ServiceBase: ServiceBase{Service: &config.Browser{PlatformName: "Android"}},
 			Environment: Environment{SessionDeleteTimeout: 3 * time.Second},
 			Caps:        caps,
 			Client:      cli,

@@ -80,8 +80,8 @@ func init() {
 	flag.StringVar(&listen, "listen", ":4444", "Network address to accept connections")
 	flag.StringVar(&confPath, "conf", "config/browsers.json", "Browsers configuration file")
 	flag.StringVar(&logConfPath, "log-conf", "", "Container logging configuration file")
-	flag.BoolVar(&reuseContainers, "reuse-containers", false, "Start -limit reusable containers from one configured Docker image")
-	flag.IntVar(&limit, "limit", 5, "Simultaneous container runs")
+	flag.BoolVar(&reuseContainers, "reuse-containers", false, "Prestart a pool of reusable Docker containers sized by -limit")
+	flag.IntVar(&limit, "limit", 5, "Maximum concurrent sessions (pool size with -reuse-containers)")
 	flag.IntVar(&retryCount, "retry-count", 1, "New session attempts retry count")
 	flag.DurationVar(&timeout, "timeout", 60*time.Second, "Session idle timeout in time.Duration format")
 	flag.DurationVar(&maxTimeout, "max-timeout", 1*time.Hour, "Maximum valid session idle timeout in time.Duration format")
@@ -434,10 +434,8 @@ func main() {
 }
 
 func run() (runErr error) {
-	signals, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	ctx, fail := context.WithCancelCause(signals)
-	defer fail(nil)
 	if cli != nil {
 		defer cli.Close()
 	}
@@ -446,7 +444,7 @@ func run() (runErr error) {
 		if startupBrowser.Name == "" {
 			return errors.New("[-] [INIT] [-reuse-containers requires exactly one browser and version with a Docker image in browsers.json]")
 		}
-		pool, err := service.StartContainerPool(ctx, fail, manager.(*service.DefaultManager), startupBrowser, limit)
+		pool, err := service.StartContainerPool(ctx, manager.(*service.DefaultManager), startupBrowser, limit)
 		if err != nil {
 			return fmt.Errorf("starting container pool: %w", err)
 		}
@@ -480,8 +478,5 @@ func run() (runErr error) {
 		}
 		s.Cancel()
 	})
-	if signals.Err() == nil {
-		return context.Cause(ctx)
-	}
 	return nil
 }
