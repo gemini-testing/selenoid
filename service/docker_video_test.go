@@ -34,6 +34,16 @@ func TestStopVideoContainerCleanup(t *testing.T) {
 			removeStatus: http.StatusNoContent, wantStopped: true,
 		},
 		{
+			name: "recorder auto-removed before Podman wait", version: "1.41",
+			waitResponse: `{"StatusCode":-1,"Error":{"Message":"container recorder does not exist in database: no such container"}}`,
+			removeStatus: http.StatusNotFound, wantStopped: true,
+		},
+		{
+			name: "recorder auto-removed during Podman wait", version: "1.41",
+			waitResponse: `{"StatusCode":-1,"Error":{"Message":"container has already been removed"}}`,
+			removeStatus: http.StatusNotFound, wantStopped: true,
+		},
+		{
 			name: "wait error triggers removal", version: "1.45", waitResponse: waitFailure,
 			removeStatus: http.StatusNoContent, wantRemovals: 1, wantStopped: true,
 			wantErrors: []string{"wait failed while recorder may still be running"},
