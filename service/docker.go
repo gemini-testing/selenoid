@@ -613,7 +613,12 @@ func stopVideoContainer(parent context.Context, cli *client.Client, requestId ui
 		select {
 		case result := <-waited:
 			if result.Error != nil {
-				err = fmt.Errorf("wait for video recorder: %s", result.Error.Message)
+				message := result.Error.Message
+				// Podman can report automatic removal in the wait body instead of returning HTTP 404.
+				if message != "container has already been removed" &&
+					message != fmt.Sprintf("container %s does not exist in database: no such container", id) {
+					err = fmt.Errorf("wait for video recorder: %s", message)
+				}
 			}
 		case err = <-failed:
 		case <-ctx.Done():
