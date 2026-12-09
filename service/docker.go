@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -20,6 +21,7 @@ import (
 	ctr "github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/strslice"
+	"github.com/docker/docker/api/types/versions"
 	"github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-connections/nat"
@@ -91,8 +93,23 @@ type portConfig struct {
 	ExposedPorts   map[nat.Port]struct{}
 }
 
+type containerStartMode uint8
+
+const (
+	startForSession containerStartMode = iota
+	startForPool
+)
+
 // StartWithCancel - Starter interface implementation
 func (d *Docker) StartWithCancel() (*StartedService, error) {
+	return d.start(context.Background(), startForSession, func(u *url.URL) error {
+		return wait(u.String(), d.StartupTimeout)
+	}, func(id string) error {
+		return removeContainer(context.Background(), d.Client, d.RequestId, id, d.Environment)
+	})
+}
+
+func (d *Docker) start(ctx context.Context, mode containerStartMode, ready func(*url.URL) error, remove func(string) error) (*StartedService, error) {
 	portConfig, err := getPortConfig(d.Service, d.Caps, d.Environment)
 	if err != nil {
 		return nil, fmt.Errorf("configuring ports: %v", err)
@@ -112,7 +129,6 @@ func (d *Docker) StartWithCancel() (*StartedService, error) {
 	devtools := portConfig.DevtoolsPort
 	requestId := d.RequestId
 	image := d.Service.Image
-	ctx := context.Background()
 	log.Printf("[%d] [CREATING_CONTAINER] [%s]", requestId, image)
 	hostConfig := ctr.HostConfig{
 		Binds:        d.Service.Volumes,
@@ -146,10 +162,9 @@ func (d *Docker) StartWithCancel() (*StartedService, error) {
 		hostConfig.PidMode = ctr.PidMode(d.Environment.PidMode)
 	}
 	cl := d.Client
-	env := getEnv(d.ServiceBase, d.Caps)
 	cfg := &ctr.Config{
 		Image:        image.(string),
-		Env:          env,
+		Env:          getEnv(d.ServiceBase, d.Caps),
 		ExposedPorts: portConfig.ExposedPorts,
 		Labels:       getLabels(d.Service, d.Caps),
 	}
@@ -166,12 +181,20 @@ func (d *Docker) StartWithCancel() (*StartedService, error) {
 	}
 	browserContainerStartTime := time.Now()
 	browserContainerId := container.ID
+	cleanupFailedStart := func(startErr error) (*StartedService, error) {
+		cleanupErr := remove(browserContainerId)
+		if mode == startForPool && cleanupErr != nil {
+			// The pool keeps ownership until it can confirm removal.
+			return &StartedService{Container: &session.Container{ID: browserContainerId}}, errors.Join(startErr, cleanupErr)
+		}
+		return nil, errors.Join(startErr, cleanupErr)
+	}
+
 	videoContainerId := ""
 	log.Printf("[%d] [STARTING_CONTAINER] [%s] [%s]", requestId, image, browserContainerId)
 	err = cl.ContainerStart(ctx, browserContainerId, ctr.StartOptions{})
 	if err != nil {
-		removeContainer(ctx, cl, requestId, browserContainerId, d.Environment)
-		return nil, fmt.Errorf("start container: %v", err)
+		return cleanupFailedStart(fmt.Errorf("start container: %w", err))
 	}
 	log.Printf("[%d] [CONTAINER_STARTED] [%s] [%s] [%.2fs]", requestId, image, browserContainerId, info.SecondsSince(browserContainerStartTime))
 
@@ -186,14 +209,8 @@ func (d *Docker) StartWithCancel() (*StartedService, error) {
 
 	stat, err := cl.ContainerInspect(ctx, browserContainerId)
 	if err != nil {
-		removeContainer(ctx, cl, requestId, browserContainerId, d.Environment)
-		return nil, fmt.Errorf("inspect container %s: %s", browserContainerId, err)
+		return cleanupFailedStart(fmt.Errorf("inspect container %s: %w", browserContainerId, err))
 	}
-	// _, ok := stat.NetworkSettings.Ports[selenium]
-	// if !ok {
-	// 	removeContainer(ctx, cl, requestId, browserContainerId, d.Environment)
-	// 	return nil, fmt.Errorf("no bindings available for %v", selenium)
-	// }
 	servicePort := d.Service.Port
 	pc := map[string]nat.Port{
 		servicePort:      selenium,
@@ -208,18 +225,17 @@ func (d *Docker) StartWithCancel() (*StartedService, error) {
 	if d.Video {
 		videoContainerId, err = startVideoContainer(ctx, cl, requestId, stat, d.Environment, d.ServiceBase, d.Caps)
 		if err != nil {
-			return nil, fmt.Errorf("start video container: %v", err)
+			return cleanupFailedStart(err)
 		}
 	}
 
 	serviceStartTime := time.Now()
-	err = wait(u.String(), d.StartupTimeout)
+	err = ready(u)
 	if err != nil {
 		if videoContainerId != "" {
 			stopVideoContainer(ctx, cl, requestId, videoContainerId, d.Environment)
 		}
-		removeContainer(ctx, cl, requestId, browserContainerId, d.Environment)
-		return nil, fmt.Errorf("wait: %v", err)
+		return cleanupFailedStart(fmt.Errorf("wait: %w", err))
 	}
 	log.Printf("[%d] [SERVICE_STARTED] [%s] [%s] [%.2fs]", requestId, image, browserContainerId, info.SecondsSince(serviceStartTime))
 	log.Printf("[%d] [PROXY_TO] [%s] [%s]", requestId, browserContainerId, u.String())
@@ -243,37 +259,48 @@ func (d *Docker) StartWithCancel() (*StartedService, error) {
 		},
 		HostPort: hostPort,
 		Origin:   origin,
-		Cancel: func() {
-			if videoContainerId != "" {
-				stopVideoContainer(ctx, cl, requestId, videoContainerId, d.Environment)
-			}
-			defer removeContainer(ctx, cl, requestId, browserContainerId, d.Environment)
-			if d.LogOutputDir != "" && (d.SaveAllLogs || d.Log) {
-				r, err := d.Client.ContainerLogs(ctx, browserContainerId, ctr.LogsOptions{
-					Timestamps: true,
-					ShowStdout: true,
-					ShowStderr: true,
-				})
-				if err != nil {
-					log.Printf("[%d] [FAILED_TO_COPY_LOGS] [%s] [Failed to capture container logs: %v]", requestId, browserContainerId, err)
-					return
-				}
-				defer r.Close()
-				filename := filepath.Join(d.LogOutputDir, d.LogName)
-				f, err := os.Create(filename)
-				if err != nil {
-					log.Printf("[%d] [FAILED_TO_COPY_LOGS] [%s] [Failed to create log file %s: %v]", requestId, browserContainerId, filename, err)
-					return
-				}
-				defer f.Close()
-				_, err = stdcopy.StdCopy(f, f, r)
-				if err != nil {
-					log.Printf("[%d] [FAILED_TO_COPY_LOGS] [%s] [Failed to copy data to log file %s: %v]", requestId, browserContainerId, filename, err)
-				}
-			}
-		},
+	}
+	if mode == startForPool {
+		s.startRecorder = func(ctx context.Context, requestID uint64, caps session.Caps) (string, error) {
+			return startVideoContainer(ctx, cl, requestID, stat, d.Environment, d.ServiceBase, caps)
+		}
+		return &s, nil
+	}
+	s.Cancel = func() {
+		if videoContainerId != "" {
+			stopVideoContainer(ctx, cl, requestId, videoContainerId, d.Environment)
+		}
+		defer remove(browserContainerId)
+		if d.LogOutputDir != "" && (d.SaveAllLogs || d.Log) {
+			d.copyLogs(ctx, requestId, browserContainerId, d.LogName, "")
+		}
 	}
 	return &s, nil
+}
+
+func (d *Docker) copyLogs(ctx context.Context, requestId uint64, browserContainerId, logName, since string) {
+	r, err := d.Client.ContainerLogs(ctx, browserContainerId, ctr.LogsOptions{
+		Timestamps: true,
+		Since:      since,
+		ShowStdout: true,
+		ShowStderr: true,
+	})
+	if err != nil {
+		log.Printf("[%d] [FAILED_TO_COPY_LOGS] [%s] [Failed to capture container logs: %v]", requestId, browserContainerId, err)
+		return
+	}
+	defer r.Close()
+	filename := filepath.Join(d.LogOutputDir, logName)
+	f, err := os.Create(filename)
+	if err != nil {
+		log.Printf("[%d] [FAILED_TO_COPY_LOGS] [%s] [Failed to create log file %s: %v]", requestId, browserContainerId, filename, err)
+		return
+	}
+	defer f.Close()
+	_, err = stdcopy.StdCopy(f, f, r)
+	if err != nil {
+		log.Printf("[%d] [FAILED_TO_COPY_LOGS] [%s] [Failed to copy data to log file %s: %v]", requestId, browserContainerId, filename, err)
+	}
 }
 
 func getPortConfig(service *config.Browser, caps session.Caps, env Environment) (*portConfig, error) {
@@ -510,6 +537,7 @@ func getContainerIP(networkName string, stat types.ContainerJSON) string {
 	return ""
 }
 
+// On failure, a nonempty ID means Docker still needs to confirm removal.
 func startVideoContainer(ctx context.Context, cl *client.Client, requestId uint64, browserContainer types.ContainerJSON, environ Environment, service ServiceBase, caps session.Caps) (string, error) {
 	videoContainerStartTime := time.Now()
 	videoContainerImage := environ.VideoContainerImage
@@ -548,17 +576,20 @@ func startVideoContainer(ctx context.Context, cl *client.Client, requestId uint6
 		hostConfig,
 		&network.NetworkingConfig{}, nil, "")
 	if err != nil {
-		removeContainer(ctx, cl, requestId, browserContainer.ID, environ)
-		return "", fmt.Errorf("create video container: %v", err)
+		return "", fmt.Errorf("create video container: %w", err)
 	}
 
 	videoContainerId := videoContainer.ID
 	log.Printf("[%d] [STARTING_VIDEO_CONTAINER] [%s] [%s]", requestId, videoContainerImage, videoContainerId)
 	err = cl.ContainerStart(ctx, videoContainerId, ctr.StartOptions{})
 	if err != nil {
-		removeContainer(ctx, cl, requestId, browserContainer.ID, environ)
-		removeContainer(ctx, cl, requestId, videoContainerId, environ)
-		return "", fmt.Errorf("start video container: %v", err)
+		cleanup, cancel := context.WithTimeout(context.Background(), environ.SessionDeleteTimeout)
+		defer cancel()
+		startErr := fmt.Errorf("start video container: %w", err)
+		if cleanupErr := removeContainer(cleanup, cl, requestId, videoContainerId, environ); cleanupErr != nil {
+			return videoContainerId, errors.Join(startErr, cleanupErr)
+		}
+		return "", startErr
 	}
 	log.Printf("[%d] [VIDEO_CONTAINER_STARTED] [%s] [%s] [%.2fs]", requestId, videoContainerImage, videoContainerId, info.SecondsSince(videoContainerStartTime))
 	return videoContainerId, nil
@@ -572,41 +603,63 @@ func getVideoOutputDir(env Environment) string {
 	return env.VideoOutputDir
 }
 
-func stopVideoContainer(ctx context.Context, cli *client.Client, requestId uint64, containerId string, env Environment) {
-	log.Printf("[%d] [STOPPING_VIDEO_CONTAINER] [%s]", requestId, containerId)
-	err := cli.ContainerKill(ctx, containerId, "TERM")
-	if err != nil {
-		log.Printf("[%d] [FAILED_TO_STOP_VIDEO_CONTAINER] [%s] [%v]", requestId, containerId, err)
-		return
+func stopVideoContainer(parent context.Context, cli *client.Client, requestId uint64, id string, env Environment) (stopped bool, err error) {
+	log.Printf("[%d] [STOPPING_VIDEO_CONTAINER] [%s]", requestId, id)
+	ctx, cancel := context.WithTimeout(parent, env.SessionDeleteTimeout)
+	defer cancel()
+	err = cli.ContainerKill(ctx, id, "TERM")
+	if err == nil {
+		waited, failed := cli.ContainerWait(ctx, id, ctr.WaitConditionNotRunning)
+		select {
+		case result := <-waited:
+			if result.Error != nil {
+				err = fmt.Errorf("wait for video recorder: %s", result.Error.Message)
+			}
+		case err = <-failed:
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
 	}
-	notRunning, doesNotExist := cli.ContainerWait(ctx, containerId, ctr.WaitConditionNotRunning)
-	select {
-	case <-doesNotExist:
-	case <-notRunning:
-		removeContainer(ctx, cli, requestId, containerId, env)
-		return
-	case <-time.After(env.SessionDeleteTimeout):
-		removeContainer(ctx, cli, requestId, containerId, env)
-		return
+	// The Docker SDK disables AutoRemove below API 1.25. On newer APIs, an
+	// explicit removal can conflict with the daemon's automatic cleanup.
+	if !client.IsErrNotFound(err) && (err != nil || versions.LessThan(cli.ClientVersion(), "1.25")) {
+		cleanup, done := context.WithTimeout(context.Background(), env.SessionDeleteTimeout)
+		defer done()
+		cleanupErr := removeContainer(cleanup, cli, requestId, id, env)
+		if stopErr := errors.Join(err, cleanupErr); stopErr != nil {
+			log.Printf("[%d] [FAILED_TO_STOP_VIDEO_CONTAINER] [%s] [%v]", requestId, id, stopErr)
+			return cleanupErr == nil, stopErr
+		}
 	}
-	log.Printf("[%d] [STOPPED_VIDEO_CONTAINER] [%s]", requestId, containerId)
+	log.Printf("[%d] [STOPPED_VIDEO_CONTAINER] [%s]", requestId, id)
+	return true, nil
 }
 
-func removeContainer(ctx context.Context, cli *client.Client, requestId uint64, id string, env Environment) {
+func removeContainer(ctx context.Context, cli *client.Client, requestId uint64, id string, env Environment) error {
 	log.Printf("[%d] [REMOVING_CONTAINER] [%s]", requestId, id)
 
 	if env.GracefulShutdown {
 		timeout := 5
-		err := cli.ContainerStop(ctx, id, ctr.StopOptions{Timeout: &timeout})
+		stopCtx := ctx
+		if deadline, ok := ctx.Deadline(); ok {
+			// Reserve time for forced removal if a graceful stop stalls.
+			grace := time.Until(deadline) / 2
+			timeout = min(timeout, max(0, int(grace.Seconds())))
+			var cancel context.CancelFunc
+			stopCtx, cancel = context.WithTimeout(ctx, grace)
+			defer cancel()
+		}
+		err := cli.ContainerStop(stopCtx, id, ctr.StopOptions{Timeout: &timeout})
 		if err != nil {
 			log.Printf("[%d] [FAILED_TO_STOP_CONTAINER] [%s] [%v]", requestId, id, err)
 		}
 	}
 
 	err := cli.ContainerRemove(ctx, id, ctr.RemoveOptions{Force: true, RemoveVolumes: true})
-	if err != nil {
+	if err != nil && !client.IsErrNotFound(err) {
 		log.Printf("[%d] [FAILED_TO_REMOVE_CONTAINER] [%s] [%v]", requestId, id, err)
-		return
+		return err
 	}
 	log.Printf("[%d] [CONTAINER_REMOVED] [%s]", requestId, id)
+	return nil
 }

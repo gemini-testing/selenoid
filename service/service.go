@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/http"
@@ -44,11 +45,16 @@ type ServiceBase struct {
 
 // StartedService - all started service properties
 type StartedService struct {
-	Url       *url.URL
-	Container *session.Container
-	HostPort  session.HostPort
-	Origin    string
-	Cancel    func()
+	RecordVideo      func(context.Context, uint64, session.Caps) (stop func() error, err error)
+	Url              *url.URL
+	Container        *session.Container
+	HostPort         session.HostPort
+	Origin           string
+	Cancel           func()
+	ReleaseContainer func(reason error, capacityReleased func()) error
+
+	startRecorder func(context.Context, uint64, session.Caps) (string, error)
+	recorderID    string
 }
 
 // Starter - interface to create session with cancellation ability
@@ -98,34 +104,25 @@ func (m *DefaultManager) Find(caps session.Caps, requestId uint64) (Starter, boo
 }
 
 func wait(u string, t time.Duration) error {
-	up := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		for {
-			select {
-			case <-done:
-				return
-			default:
-			}
-			req, _ := http.NewRequest(http.MethodHead, u, nil)
-			req.Close = true
-			resp, err := http.DefaultClient.Do(req)
-			if resp != nil {
-				_ = resp.Body.Close()
-			}
-			if err != nil {
-				<-time.After(50 * time.Millisecond)
-				continue
-			}
-			up <- struct{}{}
-			return
+	ctx, cancel := context.WithTimeout(context.Background(), t)
+	defer cancel()
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
+		if err != nil {
+			return fmt.Errorf("%s does not respond in %v: %w", u, t, err)
 		}
-	}()
-	select {
-	case <-time.After(t):
-		close(done)
-		return fmt.Errorf("%s does not respond in %v", u, t)
-	case <-up:
+		req.Close = true
+		resp, err := http.DefaultClient.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%s does not respond in %v: %w", u, t, ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
-	return nil
 }

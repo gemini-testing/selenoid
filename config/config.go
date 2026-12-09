@@ -119,6 +119,29 @@ func (config *Config) Load(browsers, containerLogs string) error {
 	return nil
 }
 
+// SingleDockerBrowser returns the fixed environment of a single-image configuration.
+func (config *Config) SingleDockerBrowser() session.Caps {
+	config.lock.RLock()
+	defer config.lock.RUnlock()
+	if len(config.Browsers) != 1 {
+		return session.Caps{}
+	}
+	for name, browser := range config.Browsers {
+		if len(browser.Versions) != 1 {
+			return session.Caps{}
+		}
+		for version, settings := range browser.Versions {
+			if name == "" || version == "" || settings == nil {
+				return session.Caps{}
+			}
+			if image, ok := settings.Image.(string); ok && strings.TrimSpace(image) != "" {
+				return session.Caps{Name: name, Version: version}
+			}
+		}
+	}
+	return session.Caps{}
+}
+
 // Find - find concrete browser
 func (config *Config) Find(name string, version string) (*Browser, string, bool) {
 	config.lock.RLock()
