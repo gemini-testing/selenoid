@@ -128,11 +128,11 @@ func (config *Config) SingleDockerBrowser() session.Caps {
 	}
 	for name, browser := range config.Browsers {
 		if len(browser.Versions) != 1 {
-			break
+			return session.Caps{}
 		}
 		for version, settings := range browser.Versions {
 			if name == "" || version == "" || settings == nil {
-				break
+				return session.Caps{}
 			}
 			if image, ok := settings.Image.(string); ok && strings.TrimSpace(image) != "" {
 				return session.Caps{Name: name, Version: version}

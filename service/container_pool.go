@@ -31,6 +31,7 @@ type ContainerPool struct {
 }
 
 func StartContainerPool(parent context.Context, manager *DefaultManager, caps session.Caps, size int) (*ContainerPool, error) {
+	// Use Selenoid's default resolution because the pool starts before any session request.
 	caps.ScreenResolution = "1920x1080x24"
 	starter, ok := manager.Find(caps, 0)
 	docker, isDocker := starter.(*Docker)
