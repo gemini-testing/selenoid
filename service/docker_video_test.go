@@ -1,16 +1,61 @@
 package service
 
 import (
+	"bytes"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/aerokube/selenoid/config"
+	"github.com/aerokube/selenoid/session"
+	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/client"
 	"github.com/stretchr/testify/require"
 )
+
+func TestStartVideoContainerLogsStartFailure(t *testing.T) {
+	const runtimeError = "runc create failed: unable to apply cgroup configuration: mkdir /sys/fs/cgroup/perf_event/s_239: no such file or directory"
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1.41/containers/create", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"Id":"recorder"}`)
+	})
+	mux.HandleFunc("POST /v1.41/containers/recorder/start", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprintf(w, `{"message":%q}`, runtimeError)
+	})
+	var removed atomic.Bool
+	mux.HandleFunc("DELETE /v1.41/containers/recorder", func(w http.ResponseWriter, _ *http.Request) {
+		removed.Store(true)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	cli, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithVersion("1.41"), client.WithHTTPClient(server.Client()))
+	require.NoError(t, err)
+	defer cli.Close()
+
+	var output bytes.Buffer
+	originalOutput := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(originalOutput) })
+
+	browser := types.ContainerJSON{
+		ContainerJSONBase: &types.ContainerJSONBase{ID: "browser"},
+		NetworkSettings:   &types.NetworkSettings{},
+	}
+	env := Environment{VideoContainerImage: "video-recorder", SessionDeleteTimeout: time.Second}
+	id, err := startVideoContainer(t.Context(), cli, 7, browser, env, ServiceBase{Service: &config.Browser{}}, session.Caps{})
+	require.Empty(t, id)
+	require.ErrorContains(t, err, runtimeError)
+	require.True(t, removed.Load())
+	require.Contains(t, output.String(), "[7] [VIDEO_CONTAINER_START_FAILED] [recorder] [start video container: Error response from daemon: "+runtimeError+"]")
+}
 
 func TestStopVideoContainerCleanup(t *testing.T) {
 	const waitSuccess = `{"StatusCode":255}`

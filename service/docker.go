@@ -586,6 +586,7 @@ func startVideoContainer(ctx context.Context, cl *client.Client, requestId uint6
 		cleanup, cancel := context.WithTimeout(context.Background(), environ.SessionDeleteTimeout)
 		defer cancel()
 		startErr := fmt.Errorf("start video container: %w", err)
+		log.Printf("[%d] [VIDEO_CONTAINER_START_FAILED] [%s] [%v]", requestId, videoContainerId, startErr)
 		if cleanupErr := removeContainer(cleanup, cl, requestId, videoContainerId, environ); cleanupErr != nil {
 			return videoContainerId, errors.Join(startErr, cleanupErr)
 		}
