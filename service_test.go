@@ -44,6 +44,33 @@ func updateMux(mux http.Handler) {
 	cli, _ = client.NewClientWithOpts(client.FromEnv)
 }
 
+func TestDockerAPIVersionSelection(t *testing.T) {
+	for _, tc := range []struct{ server, override, want string }{
+		{"1.24", "", "1.24"},
+		{"1.41", "", "1.41"},
+		{"1.45", "", "1.45"},
+		{"1.45", "1.41", "1.41"},
+	} {
+		t.Run(tc.server+"/override="+tc.override, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"ApiVersion":%q}`, tc.server)
+			}))
+			defer server.Close()
+			t.Setenv("DOCKER_HOST", "tcp://"+hostPort(server.URL))
+			t.Setenv("DOCKER_API_VERSION", tc.override)
+
+			ignore := func(string) {}
+			docker, err := createCompatibleDockerClient(ignore, ignore, func(version string) {
+				t.Fatalf("unexpected fallback to Docker API %s", version)
+			})
+			assert.NoError(t, err)
+			defer docker.Close()
+			assert.Equal(t, tc.want, docker.ClientVersion())
+		})
+	}
+}
+
 func testMux() http.Handler {
 	mux := http.NewServeMux()
 
