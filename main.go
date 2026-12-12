@@ -225,7 +225,8 @@ func createCompatibleDockerClient(onVersionSpecified, onVersionDetermined, onUsi
 	if dockerApiVersionEnv != "" {
 		onVersionSpecified(dockerApiVersionEnv)
 	} else {
-		maxMajorVersion, maxMinorVersion := parseVersion(api.DefaultVersion)
+		// Keep probing API 1.45 even though the patched Docker 25 client defaults to 1.44.
+		maxMajorVersion, maxMinorVersion := parseVersion("1.45")
 		minMajorVersion, minMinorVersion := parseVersion("1.24")
 		for majorVersion := maxMajorVersion; majorVersion >= minMajorVersion; majorVersion-- {
 			for minorVersion := maxMinorVersion; minorVersion >= minMinorVersion; minorVersion-- {
