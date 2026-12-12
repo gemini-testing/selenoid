@@ -438,6 +438,8 @@ func TestOrdinarySessionFailureReleasesQueueBeforeCleanup(t *testing.T) {
 }
 
 func TestSessionFailedAfterTimeout(t *testing.T) {
+	oldTimeout := newSessionAttemptTimeout
+	defer func() { newSessionAttemptTimeout = oldTimeout }()
 	newSessionAttemptTimeout = 10 * time.Millisecond
 	manager = &HTTPTest{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-time.After(100 * time.Millisecond)
@@ -457,15 +459,27 @@ func TestSessionFailedAfterTimeout(t *testing.T) {
 }
 
 func TestClientDisconnected(t *testing.T) {
-	manager = &HTTPTest{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-time.After(1000 * time.Millisecond)
-	})}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stopped := make(chan bool, 1)
+	manager = &HTTPTest{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			cancel()
+			<-r.Context().Done()
+		}),
+		Cancel: stopped,
+	}
 
-	req, _ := http.NewRequest(http.MethodPost, With(srv.URL).Path("/wd/hub/session"), bytes.NewReader([]byte("{}")))
-	ctx, cancel := context.WithCancel(req.Context())
-	go http.DefaultClient.Do(req.WithContext(ctx))
-	<-time.After(10 * time.Millisecond)
-	cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, With(srv.URL).Path("/wd/hub/session"), bytes.NewReader([]byte("{}")))
+	assert.NoError(t, err)
+	_, err = http.DefaultClient.Do(req)
+	assert.ErrorIs(t, err, context.Canceled)
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("session creation did not stop after the client disconnected")
+	}
 
 	resp, err := http.Get(With(srv.URL).Path("/status"))
 	assert.NoError(t, err)
@@ -477,6 +491,8 @@ func TestClientDisconnected(t *testing.T) {
 }
 
 func TestSessionFailedAfterTwoTimeout(t *testing.T) {
+	oldTimeout, oldRetries := newSessionAttemptTimeout, retryCount
+	defer func() { newSessionAttemptTimeout, retryCount = oldTimeout, oldRetries }()
 	retryCount = 2
 	newSessionAttemptTimeout = 10 * time.Millisecond
 	manager = &HTTPTest{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
