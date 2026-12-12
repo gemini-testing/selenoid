@@ -33,6 +33,8 @@ const (
 	overrideVideoOutputDir = "OVERRIDE_VIDEO_OUTPUT_DIR"
 )
 
+var ErrVideoRecorderStart = errors.New("video recorder startup failed")
+
 var ports = struct {
 	VNC, Devtools, Fileserver, Clipboard string
 }{
@@ -576,7 +578,8 @@ func startVideoContainer(ctx context.Context, cl *client.Client, requestId uint6
 		hostConfig,
 		&network.NetworkingConfig{}, nil, "")
 	if err != nil {
-		return "", fmt.Errorf("create video container: %w", err)
+		log.Printf("[%d] [VIDEO_CONTAINER_CREATE_FAILED] [%s] [%v]", requestId, videoContainerImage, err)
+		return "", fmt.Errorf("%w: create video container: %w", ErrVideoRecorderStart, err)
 	}
 
 	videoContainerId := videoContainer.ID
@@ -585,7 +588,8 @@ func startVideoContainer(ctx context.Context, cl *client.Client, requestId uint6
 	if err != nil {
 		cleanup, cancel := context.WithTimeout(context.Background(), environ.SessionDeleteTimeout)
 		defer cancel()
-		startErr := fmt.Errorf("start video container: %w", err)
+		log.Printf("[%d] [VIDEO_CONTAINER_START_FAILED] [%s] [start video container: %v]", requestId, videoContainerId, err)
+		startErr := fmt.Errorf("%w: %w", ErrVideoRecorderStart, err)
 		if cleanupErr := removeContainer(cleanup, cl, requestId, videoContainerId, environ); cleanupErr != nil {
 			return videoContainerId, errors.Join(startErr, cleanupErr)
 		}

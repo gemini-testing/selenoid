@@ -114,6 +114,14 @@ func getSerial() uint64 {
 	return num
 }
 
+func writeServiceStartupError(w http.ResponseWriter, err error) {
+	if errors.Is(err, service.ErrVideoRecorderStart) {
+		w.Header().Set("X-Selenoid-Error", "VIDEO_CONTAINER_START_FAILED")
+		err = errors.New("Failed to start video recording on this host. Retry the session, or set enableVideo to false if you can run without a recording.")
+	}
+	jsonerror.SessionNotCreated(err).Encode(w)
+}
+
 func create(w http.ResponseWriter, r *http.Request) {
 	sessionStartTime := time.Now()
 	requestId := serial()
@@ -201,7 +209,7 @@ func create(w http.ResponseWriter, r *http.Request) {
 	startedService, err := starter.StartWithCancel()
 	if err != nil {
 		log.Printf("[%d] [SERVICE_STARTUP_FAILED] [%v]", requestId, err)
-		jsonerror.SessionNotCreated(err).Encode(w)
+		writeServiceStartupError(w, err)
 		queue.Drop()
 		return
 	}
@@ -239,7 +247,7 @@ func create(w http.ResponseWriter, r *http.Request) {
 		stopVideo, err = startedService.RecordVideo(ctx, requestId, caps)
 		done()
 		if err != nil {
-			jsonerror.SessionNotCreated(err).Encode(w)
+			writeServiceStartupError(w, err)
 			return
 		}
 	}
