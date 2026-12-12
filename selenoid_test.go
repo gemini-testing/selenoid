@@ -71,6 +71,7 @@ func TestServiceStartupFailure(t *testing.T) {
 	rsp, err := http.Post(With(srv.URL).Path("/wd/hub/session"), "", bytes.NewReader([]byte("{}")))
 	assert.NoError(t, err)
 	assert.Equal(t, rsp.StatusCode, http.StatusInternalServerError)
+	assert.Empty(t, rsp.Header.Get("X-Selenoid-Error"))
 	assert.Equal(t, queue.Used(), 0)
 }
 

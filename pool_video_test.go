@@ -125,6 +125,51 @@ func TestPooledVideoFollowsEachSession(t *testing.T) {
 	require.Equal(t, int32(3), starts.Load())
 }
 
+func requireVideoStartupError(t *testing.T, response *http.Response, body []byte) {
+	t.Helper()
+	require.Equal(t, http.StatusInternalServerError, response.StatusCode, string(body))
+	require.JSONEq(t, `{"value":{"error":"session not created","message":"Failed to start video recording on this host. Retry the session, or set enableVideo to false if you can run without a recording."}}`, string(body))
+	require.Equal(t, "VIDEO_CONTAINER_START_FAILED", response.Header.Get("X-Selenoid-Error"))
+}
+
+func TestVideoStartupErrorWithoutReuse(t *testing.T) {
+	previousMode, previousManager, previousDir, previousLogs := reuseContainers, manager, videoOutputDir, logOutputDir
+	defer func() {
+		reuseContainers, manager, videoOutputDir, logOutputDir = previousMode, previousManager, previousDir, previousLogs
+	}()
+	reuseContainers = false
+	videoOutputDir = t.TempDir()
+	mux := http.NewServeMux()
+	mux.Handle("/", testMux())
+	mux.HandleFunc("/v1.29/containers/create", func(w http.ResponseWriter, r *http.Request) {
+		var c container.Config
+		if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
+			t.Error(err)
+			return
+		}
+		if c.Image == "aerokube/video-recorder" {
+			http.Error(w, "recorder unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"Id":"e90e34656806"}`)
+	})
+	mux.HandleFunc("/v1.29/containers/e90e34656806", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "browser cleanup failed", http.StatusInternalServerError)
+	})
+	updateMux(mux)
+	defer updateMux(testMux())
+	env := testEnvironment()
+	manager = &service.DefaultManager{Environment: env, Config: testConfig(env), Client: cli}
+	response, err := http.Post(srv.URL+"/wd/hub/session", "application/json", strings.NewReader(`{"desiredCapabilities":{"browserName":"firefox","version":"33.0","enableVideo":true}}`))
+	require.NoError(t, err)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	requireVideoStartupError(t, response, body)
+	require.True(t, queue.HasCapacity())
+}
+
 func TestPoolRecoversFromRecorderFailures(t *testing.T) {
 	for _, failAt := range []string{"create", "start", "stop", "stop-removed"} {
 		t.Run(failAt, func(t *testing.T) {
@@ -213,6 +258,11 @@ func TestPoolRecoversFromRecorderFailures(t *testing.T) {
 				body, err := io.ReadAll(response.Body)
 				require.NoError(t, err)
 				require.Equal(t, status, response.StatusCode, string(body))
+				if status == http.StatusInternalServerError {
+					requireVideoStartupError(t, response, body)
+				} else {
+					require.Empty(t, response.Header.Get("X-Selenoid-Error"))
+				}
 			}
 			deleteSession := func(id int32, status int) {
 				req, err := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/wd/hub/session/recorder-failure-%d", srv.URL, id), nil)
