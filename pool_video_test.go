@@ -21,6 +21,7 @@ import (
 )
 
 func TestPooledVideoFollowsEachSession(t *testing.T) {
+	const protectedFile = "/private/browser.conf"
 	previousMode, previousManager, previousQueue, previousDir, previousLogs := reuseContainers, manager, queue, videoOutputDir, saveAllLogs
 	defer func() {
 		reuseContainers, manager, queue, videoOutputDir, saveAllLogs = previousMode, previousManager, previousQueue, previousDir, previousLogs
@@ -41,7 +42,10 @@ func TestPooledVideoFollowsEachSession(t *testing.T) {
 	})
 	mux.HandleFunc("/session/", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"value":null}`) })
 	mux.HandleFunc("/v1.29/containers/create", func(w http.ResponseWriter, r *http.Request) {
-		var c container.Config
+		var c struct {
+			container.Config
+			HostConfig container.HostConfig
+		}
 		if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
 			t.Error(err)
 			return
@@ -49,6 +53,9 @@ func TestPooledVideoFollowsEachSession(t *testing.T) {
 		id := "e90e34656806"
 		if c.Image == "aerokube/video-recorder" {
 			id = "recorder"
+			if len(c.HostConfig.Mounts) != 0 || strings.Contains(strings.Join(c.HostConfig.Binds, ","), protectedFile) {
+				t.Error("recorder received the protected browser file")
+			}
 			if !slices.Contains(c.Env, "BROWSER_CONTAINER_ID=e90e34656806") || !slices.Contains(c.Env, "CODEC=libx264") || !slices.Contains(c.Env, "FRAME_RATE=15") || !slices.Contains(c.Env, "VIDEO_SIZE=640x480") {
 				t.Errorf("unexpected recorder env: %v", c.Env)
 			}
@@ -57,8 +64,13 @@ func TestPooledVideoFollowsEachSession(t *testing.T) {
 					filename.Store(name)
 				}
 			}
-		} else if !slices.Contains(c.Env, "ENABLE_VIDEO=true") {
-			t.Error("browser env did not include the configured ENABLE_VIDEO=true")
+		} else {
+			if mounts := c.HostConfig.Mounts; len(mounts) != 1 || mounts[0].Source != protectedFile || !mounts[0].ReadOnly {
+				t.Error("pooled browser did not receive the protected file read-only")
+			}
+			if !slices.Contains(c.Env, "ENABLE_VIDEO=true") {
+				t.Error("browser env did not include the configured ENABLE_VIDEO=true")
+			}
 		}
 		w.WriteHeader(http.StatusCreated)
 		fmt.Fprintf(w, `{"Id":"%s"}`, id)
@@ -83,7 +95,9 @@ func TestPooledVideoFollowsEachSession(t *testing.T) {
 	env := testEnvironment()
 	env.SessionDeleteTimeout = time.Second
 	cfg := testConfig(env)
-	cfg.Browsers["firefox"].Versions["33.0"].Env = []string{"ENABLE_VIDEO=true"}
+	browser := cfg.Browsers["firefox"].Versions["33.0"]
+	browser.Env = []string{"ENABLE_VIDEO=true"}
+	browser.ProtectedFile = protectedFile
 	pool, err := service.StartContainerPool(t.Context(), &service.DefaultManager{Environment: env, Config: cfg, Client: cli}, session.Caps{Name: "firefox", Version: "33.0"}, 1)
 	require.NoError(t, err)
 	defer pool.Close()

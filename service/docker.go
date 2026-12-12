@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/aerokube/selenoid/config"
 	"github.com/aerokube/selenoid/session"
 	ctr "github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/strslice"
 	"github.com/docker/docker/api/types/versions"
@@ -30,6 +32,7 @@ import (
 
 const (
 	sysAdmin               = "SYS_ADMIN"
+	protectedFileTarget    = "/run/selenoid/browser-secret"
 	overrideVideoOutputDir = "OVERRIDE_VIDEO_OUTPUT_DIR"
 )
 
@@ -139,6 +142,7 @@ func (d *Docker) start(ctx context.Context, mode containerStartMode, ready func(
 		Tmpfs:        d.Service.Tmpfs,
 		ShmSize:      getShmSize(d.Service),
 		Privileged:   d.Privileged,
+		PidMode:      ctr.PidMode(d.PidMode),
 		Resources: ctr.Resources{
 			Memory:   mem,
 			NanoCPUs: cpu,
@@ -158,13 +162,13 @@ func (d *Docker) start(ctx context.Context, mode containerStartMode, ready func(
 	if len(d.Service.Sysctl) > 0 {
 		hostConfig.Sysctls = d.Service.Sysctl
 	}
-	if d.Environment.PidMode != "" {
-		hostConfig.PidMode = ctr.PidMode(d.Environment.PidMode)
+	if err := d.configureProtectedFile(&hostConfig); err != nil {
+		return nil, err
 	}
 	cl := d.Client
 	cfg := &ctr.Config{
 		Image:        image.(string),
-		Env:          getEnv(d.ServiceBase, d.Caps),
+		Env:          getBrowserEnv(d.ServiceBase, d.Caps),
 		ExposedPorts: portConfig.ExposedPorts,
 		Labels:       getLabels(d.Service, d.Caps),
 	}
@@ -387,6 +391,16 @@ func getTimeZone(service ServiceBase, caps session.Caps) *time.Location {
 	return timeZone
 }
 
+func getBrowserEnv(service ServiceBase, caps session.Caps) []string {
+	env := getEnv(service, caps)
+	// Some browser images enable verbose driver logs unless VERBOSE is explicitly empty.
+	if service.Service.ProtectedFile != "" && slices.Contains(caps.Env, "VERBOSE=") {
+		env = slices.DeleteFunc(env, func(value string) bool { return strings.HasPrefix(value, "VERBOSE=") })
+		env = append(env, "VERBOSE=")
+	}
+	return env
+}
+
 func getEnv(service ServiceBase, caps session.Caps) []string {
 	env := []string{
 		fmt.Sprintf("TZ=%s", getTimeZone(service, caps)),
@@ -401,8 +415,34 @@ func getEnv(service ServiceBase, caps session.Caps) []string {
 		env = append(env, fmt.Sprintf("CODEC=%s", caps.VideoCodec))
 	}
 	env = append(env, service.Service.Env...)
-	env = append(env, caps.Env...)
+	// Session variables can affect the browser entrypoint before it drops privileges.
+	if service.Service.ProtectedFile == "" {
+		env = append(env, caps.Env...)
+	}
 	return env
+}
+
+func (d *Docker) configureProtectedFile(hostConfig *ctr.HostConfig) error {
+	file := d.Service.ProtectedFile
+	if file == "" {
+		return nil
+	}
+	if d.Privileged {
+		return fmt.Errorf("a protected browser cannot run in privileged mode")
+	}
+	if d.PidMode != "" && d.PidMode != "private" {
+		return fmt.Errorf("a protected browser requires a private PID namespace")
+	}
+	if !filepath.IsAbs(file) {
+		return fmt.Errorf("a protected browser requires an absolute host file path")
+	}
+
+	hostConfig.SecurityOpt = append(hostConfig.SecurityOpt, "no-new-privileges")
+	// The recorder inherits Service.Volumes, so keep this mount on the browser host config.
+	hostConfig.Mounts = append(hostConfig.Mounts, mount.Mount{
+		Type: mount.TypeBind, Source: file, Target: protectedFileTarget, ReadOnly: true,
+	})
+	return nil
 }
 
 func getShmSize(service *config.Browser) int64 {
@@ -556,9 +596,7 @@ func startVideoContainer(ctx context.Context, cl *client.Client, requestId uint6
 		Binds:       append([]string{fmt.Sprintf("%s:/data:rw,z", getVideoOutputDir(environ))}, service.Service.Volumes...),
 		AutoRemove:  true,
 		NetworkMode: ctr.NetworkMode(environ.Network),
-	}
-	if environ.PidMode != "" {
-		hostConfig.PidMode = ctr.PidMode(environ.PidMode)
+		PidMode:     ctr.PidMode(environ.PidMode),
 	}
 	browserContainerName := getContainerIP(environ.Network, browserContainer)
 	if environ.Network == DefaultContainerNetwork {
