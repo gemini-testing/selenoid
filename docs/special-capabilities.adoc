@@ -209,7 +209,12 @@ In big clusters you may want to pass additional metadata to every browser sessio
 labels: {"environment": "testing", "build-number": "14353"}
 ----
 
-Labels from this capability override labels from browsers configuration file. When `name` capability is specified - it is automatically added as a label to container.
+By default, labels from this capability override Docker labels from the browser configuration file.
+Selenoid also adds the `name` capability as a container label when specified.
+
+With `-reuse-containers`, Selenoid stores `labels` in the current session's capabilities.
+You can read them in `/status` while the session is active.
+The container keeps the Docker labels set at startup.
 
 === Android Skin: skin
 

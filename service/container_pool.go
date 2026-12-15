@@ -312,7 +312,7 @@ func (p *ContainerPool) acceptsContainerOptions(caps session.Caps) bool {
 	if caps.ScreenResolution != p.docker.ScreenResolution || caps.VNC {
 		return false
 	}
-	if caps.Skin != "" || caps.TimeZone != "" || caps.ContainerHostname != "" || len(caps.Labels) > 0 {
+	if caps.Skin != "" || caps.TimeZone != "" || caps.ContainerHostname != "" {
 		return false
 	}
 	if len(caps.ApplicationContainers) > 0 || len(caps.AdditionalNetworks) > 0 ||
