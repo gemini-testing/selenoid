@@ -151,9 +151,9 @@ func requireVideoStartupError(t *testing.T, response *http.Response, body []byte
 }
 
 func TestVideoStartupErrorWithoutReuse(t *testing.T) {
-	previousMode, previousManager, previousQueue, previousDir, previousLogs := reuseContainers, manager, queue, videoOutputDir, logOutputDir
+	previousMode, previousManager, previousQueue, previousDir := reuseContainers, manager, queue, videoOutputDir
 	defer func() {
-		reuseContainers, manager, queue, videoOutputDir, logOutputDir = previousMode, previousManager, previousQueue, previousDir, previousLogs
+		reuseContainers, manager, queue, videoOutputDir = previousMode, previousManager, previousQueue, previousDir
 	}()
 	reuseContainers = false
 	videoOutputDir = t.TempDir()
