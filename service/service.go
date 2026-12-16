@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -12,6 +13,8 @@ import (
 	"github.com/aerokube/selenoid/session"
 	"github.com/docker/docker/client"
 )
+
+var ErrWebDriverStartupTimeout = errors.New("WebDriver startup timed out")
 
 // Environment - all settings that influence browser startup
 type Environment struct {
@@ -78,7 +81,7 @@ type DefaultManager struct {
 func (m *DefaultManager) Find(caps session.Caps, requestId uint64) (Starter, bool) {
 	browserName := caps.BrowserName()
 	version := caps.Version
-	log.Printf("[%d] [LOCATING_SERVICE] [%s] [%s]", requestId, browserName, version)
+	log.Printf("[%d] [LOCATING_SERVICE] [%q] [%q]", requestId, browserName, version)
 	service, version, ok := m.Config.Find(browserName, version)
 	serviceBase := ServiceBase{RequestId: requestId, Service: service}
 	if !ok {
@@ -89,7 +92,7 @@ func (m *DefaultManager) Find(caps session.Caps, requestId uint64) (Starter, boo
 		if m.Client == nil {
 			return nil, false
 		}
-		log.Printf("[%d] [USING_DOCKER] [%s] [%s]", requestId, browserName, version)
+		log.Printf("[%d] [USING_DOCKER] [%q] [%q]", requestId, browserName, version)
 		return &Docker{
 			ServiceBase: serviceBase,
 			Environment: *m.Environment,
@@ -97,7 +100,7 @@ func (m *DefaultManager) Find(caps session.Caps, requestId uint64) (Starter, boo
 			Client:      m.Client,
 			LogConfig:   m.Config.ContainerLogs}, true
 	case []interface{}:
-		log.Printf("[%d] [USING_DRIVER] [%s] [%s]", requestId, browserName, version)
+		log.Printf("[%d] [USING_DRIVER] [%q] [%q]", requestId, browserName, version)
 		return &Driver{ServiceBase: serviceBase, Environment: *m.Environment, Caps: caps}, true
 	}
 	return nil, false
@@ -121,7 +124,7 @@ func wait(u string, t time.Duration) error {
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%s does not respond in %v: %w", u, t, ctx.Err())
+			return fmt.Errorf("%w: %s does not respond in %v: %w", ErrWebDriverStartupTimeout, u, t, ctx.Err())
 		case <-time.After(50 * time.Millisecond):
 		}
 	}

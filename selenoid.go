@@ -114,17 +114,12 @@ func getSerial() uint64 {
 	return num
 }
 
-func writeServiceStartupError(w http.ResponseWriter, err error) {
-	if errors.Is(err, service.ErrVideoRecorderStart) {
-		w.Header().Set("X-Selenoid-Error", "VIDEO_CONTAINER_START_FAILED")
-		err = errors.New("Failed to start video recording on this host. Retry the session, or set enableVideo to false if you can run without a recording.")
-	}
-	jsonerror.SessionNotCreated(err).Encode(w)
-}
-
 func create(w http.ResponseWriter, r *http.Request) {
 	sessionStartTime := time.Now()
 	requestId := serial()
+	if id := r.Header.Get("X-Request-ID"); safeIdentifier.MatchString(id) {
+		log.Printf("[%d] [REQUEST_ID] [%s]", requestId, id)
+	}
 	user, remote := info.RequestInfo(r)
 	body, err := io.ReadAll(r.Body)
 	_ = r.Body.Close()
@@ -160,29 +155,30 @@ func create(w http.ResponseWriter, r *http.Request) {
 	var ok bool
 	var sessionTimeout time.Duration
 	var finalVideoName, finalLogName string
-	for _, fmc := range firstMatchCaps {
+	var code, reason string
+	for i, fmc := range firstMatchCaps {
 		caps = browser.Caps
 		_ = mergo.Merge(&caps, *fmc)
 		caps.ProcessExtensionCapabilities()
 		sessionTimeout, err = getSessionTimeout(caps.SessionTimeout, maxTimeout, timeout)
 		if err != nil {
-			log.Printf("[%d] [BAD_SESSION_TIMEOUT] [%s]", requestId, caps.SessionTimeout)
-			jsonerror.InvalidArgument(err).Encode(w)
+			log.Printf("[%d] [BAD_SESSION_TIMEOUT] [%s]", requestId, err)
+			writeInvalidCapabilities(w, err)
 			queue.Drop()
 			return
 		}
 		resolution, err := getScreenResolution(caps.ScreenResolution)
 		if err != nil {
-			log.Printf("[%d] [BAD_SCREEN_RESOLUTION] [%s]", requestId, caps.ScreenResolution)
-			jsonerror.InvalidArgument(err).Encode(w)
+			log.Printf("[%d] [BAD_SCREEN_RESOLUTION] [%s]", requestId, err)
+			writeInvalidCapabilities(w, err)
 			queue.Drop()
 			return
 		}
 		caps.ScreenResolution = resolution
 		videoScreenSize, err := getVideoScreenSize(caps.VideoScreenSize, resolution)
 		if err != nil {
-			log.Printf("[%d] [BAD_VIDEO_SCREEN_SIZE] [%s]", requestId, caps.VideoScreenSize)
-			jsonerror.InvalidArgument(err).Encode(w)
+			log.Printf("[%d] [BAD_VIDEO_SCREEN_SIZE] [%s]", requestId, err)
+			writeInvalidCapabilities(w, err)
 			queue.Drop()
 			return
 		}
@@ -199,10 +195,27 @@ func create(w http.ResponseWriter, r *http.Request) {
 		if ok {
 			break
 		}
+		// A later firstMatch entry can still succeed. Keep the first rejection
+		// for a matching browser rather than reporting an unrelated version.
+		if pool, pooled := manager.(*service.ContainerPool); pooled && reason == "" {
+			_, fields := pool.CheckCapabilities(caps)
+			if len(fields) == 0 {
+				continue
+			}
+			code, reason = reuseRejection(fields, caps.ScreenResolution)
+			if len(firstMatchCaps) > 1 {
+				reason = fmt.Sprintf("firstMatch[%d]: %s", i, reason)
+			}
+		}
 	}
 	if !ok {
-		log.Printf("[%d] [ENVIRONMENT_NOT_AVAILABLE] [%s] [%s]", requestId, caps.BrowserName(), caps.Version)
-		jsonerror.InvalidArgument(errors.New("Requested environment is not available")).Encode(w)
+		if reason == "" {
+			code = "ENVIRONMENT_NOT_AVAILABLE"
+			reason = unavailableBrowser(caps, len(firstMatchCaps))
+		}
+		log.Printf("[%d] [ENVIRONMENT_NOT_AVAILABLE] [%s] [%q]", requestId, code, reason)
+		w.Header().Set(sessionErrorHeader, code)
+		jsonerror.InvalidArgument(errors.New(reason)).Encode(w)
 		queue.Drop()
 		return
 	}
@@ -283,9 +296,7 @@ func create(w http.ResponseWriter, r *http.Request) {
 				if !reuseContainers && i < retryCount {
 					continue
 				}
-				err := fmt.Errorf("New session attempts retry count exceeded")
-				log.Printf("[%d] [SESSION_FAILED] [%s] [%s]", requestId, u.String(), err)
-				jsonerror.UnknownError(err).Encode(w)
+				writeSessionTimeout(w, requestId, u.String(), http.StatusInternalServerError)
 			case context.Canceled:
 				log.Printf("[%d] [CLIENT_DISCONNECTED] [%s] [%s] [%.2fs]", requestId, user, remote, info.SecondsSince(sessionStartTime))
 			}
@@ -332,9 +343,23 @@ func create(w http.ResponseWriter, r *http.Request) {
 	} else {
 		body, err := io.ReadAll(resp.Body)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				writeSessionTimeout(w, requestId, u.String(), resp.StatusCode)
+				return
+			}
 			log.Printf("[%d] [ERROR_READING_RESPONSE] [%v]", requestId, err)
 			w.WriteHeader(resp.StatusCode)
 			return
+		}
+		if resp.StatusCode == http.StatusInternalServerError {
+			if kind := driverErrorKind(body); kind != "" {
+				log.Printf("[%d] [SESSION_FAILED] [%s] [%d] [%s]", requestId, u.String(), resp.StatusCode, kind)
+				w.Header().Set(sessionErrorHeader, "WEBDRIVER_SESSION_FAILED")
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(resp.StatusCode)
+				_, _ = w.Write(body)
+				return
+			}
 		}
 		newBody, sessionId, err := processBody(body, r.Host)
 		if err != nil {
@@ -549,7 +574,7 @@ var (
 
 func getScreenResolution(input string) (string, error) {
 	if input == "" {
-		return "1920x1080x24", nil
+		return service.DefaultScreenResolution, nil
 	}
 	if fullFormat.MatchString(input) {
 		return input, nil
@@ -557,10 +582,7 @@ func getScreenResolution(input string) (string, error) {
 	if shortFormat.MatchString(input) {
 		return fmt.Sprintf("%sx24", input), nil
 	}
-	return "", fmt.Errorf(
-		"malformed screenResolution capability: %s, correct format is WxH (1920x1080) or WxHxD (1920x1080x24)",
-		input,
-	)
+	return "", errors.New("Invalid screenResolution. Use WxH (e.g. 1920x1080) or WxHxD (e.g. 1920x1080x24).")
 }
 
 func shortenScreenResolution(screenResolution string) string {
@@ -572,10 +594,7 @@ func getVideoScreenSize(videoScreenSize string, screenResolution string) (string
 		if shortFormat.MatchString(videoScreenSize) {
 			return videoScreenSize, nil
 		}
-		return "", fmt.Errorf(
-			"malformed videoScreenSize capability: %s, correct format is WxH (1920x1080)",
-			videoScreenSize,
-		)
+		return "", errors.New("Invalid videoScreenSize. Use WxH (e.g. 1920x1080).")
 	}
 	return shortenScreenResolution(screenResolution), nil
 }
@@ -584,7 +603,7 @@ func getSessionTimeout(sessionTimeout string, maxTimeout time.Duration, defaultT
 	if sessionTimeout != "" {
 		st, err := time.ParseDuration(sessionTimeout)
 		if err != nil {
-			return 0, fmt.Errorf("invalid sessionTimeout capability: %v", err)
+			return 0, errors.New("Invalid sessionTimeout. Use a duration such as 30s or 5m.")
 		}
 		if st <= maxTimeout {
 			return st, nil

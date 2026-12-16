@@ -9,15 +9,16 @@ import (
 )
 
 func TestShouldAcceptSessionLabelsInContainerPool(t *testing.T) {
-	caps := session.Caps{ScreenResolution: "1920x1080x24"}
+	caps := session.Caps{Name: "chrome", Version: "1", ScreenResolution: "1920x1080x24"}
 	pool := ContainerPool{docker: &Docker{Caps: caps}}
 
 	caps.Labels = map[string]string{"taskId": "123"}
-	require.True(t, pool.acceptsContainerOptions(caps))
+	_, ok := pool.Find(caps, 1)
+	require.True(t, ok)
 }
 
 func TestShouldIgnoreOnlyVerboseForPooledSessions(t *testing.T) {
-	pool := ContainerPool{docker: &Docker{}}
+	pool := ContainerPool{docker: &Docker{Caps: session.Caps{Name: "chrome", Version: "1"}}, defaultVersion: "1"}
 	pool.docker.Service = &config.Browser{}
 
 	for _, caps := range []session.Caps{
@@ -25,7 +26,11 @@ func TestShouldIgnoreOnlyVerboseForPooledSessions(t *testing.T) {
 		{Platform: "Linux", Env: []string{"VERBOSE=0"}},
 		{Env: []string{"VERBOSE="}},
 	} {
-		require.True(t, pool.acceptsContainerOptions(caps), caps.Platform)
+		caps.Name = "chrome"
+		_, ok := pool.Find(caps, 1)
+		require.True(t, ok, caps.Platform)
 	}
-	require.False(t, pool.acceptsContainerOptions(session.Caps{Env: []string{"VERBOSE=1", "LANG=fr"}}))
+	matches, unsupported := pool.CheckCapabilities(session.Caps{Name: "chrome", Env: []string{"VERBOSE=1", "LANG=fr"}})
+	require.True(t, matches)
+	require.Equal(t, []string{"env"}, unsupported)
 }

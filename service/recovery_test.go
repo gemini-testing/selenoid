@@ -17,13 +17,39 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func newTestDocker(t *testing.T, overrides *http.ServeMux) (*Docker, *url.URL) {
+	t.Helper()
+	defaults := http.NewServeMux()
+	defaults.HandleFunc("POST /v1.41/containers/create", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"Id":"new"}`)
+	})
+	defaults.HandleFunc("POST /v1.41/containers/new/start", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	defaults.HandleFunc("GET /v1.41/containers/new/json", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"Id":"new","Config":{},"NetworkSettings":{"IPAddress":"127.0.0.1","Ports":{}}}`)
+	})
+	overrides.Handle("/", defaults)
+
+	server := httptest.NewServer(overrides)
+	t.Cleanup(server.Close)
+	endpoint, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	cli, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithVersion("1.41"), client.WithHTTPClient(server.Client()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cli.Close() })
+
+	return &Docker{
+		Client: cli, LogConfig: &ctr.LogConfig{},
+		ServiceBase: ServiceBase{Service: &config.Browser{Image: "test-browser", Port: endpoint.Port()}},
+		Environment: Environment{InDocker: true, SessionDeleteTimeout: time.Second, StartupTimeout: time.Second},
+	}, endpoint
+}
+
 func TestPoolRecoversAfterReadinessAndReplacementFail(t *testing.T) {
 	var removalAttempts atomic.Int32
 	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	defer server.Close()
-	endpoint, err := url.Parse(server.URL)
-	require.NoError(t, err)
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"value":{"ready":true}}`) })
 	mux.HandleFunc("GET /old/status", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"value":{"ready":false}}`) })
 	mux.HandleFunc("DELETE /v1.41/containers/old", func(w http.ResponseWriter, _ *http.Request) {
@@ -33,22 +59,11 @@ func TestPoolRecoversAfterReadinessAndReplacementFail(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
-	mux.HandleFunc("POST /v1.41/containers/create", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(201); fmt.Fprint(w, `{"Id":"new"}`) })
-	mux.HandleFunc("POST /v1.41/containers/new/start", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
-	mux.HandleFunc("GET /v1.41/containers/new/json", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintf(w, `{"Id":"new","Config":{},"NetworkSettings":{"IPAddress":"127.0.0.1","Ports":{}}}`)
-	})
-	cli, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithVersion("1.41"), client.WithHTTPClient(server.Client()))
-	require.NoError(t, err)
-	defer cli.Close()
+	docker, endpoint := newTestDocker(t, mux)
 	ctx, cancel := context.WithCancel(t.Context())
 	pool := &ContainerPool{
 		ctx: ctx, cancel: cancel, idle: make(chan int, 2),
-		docker: &Docker{
-			Client: cli, LogConfig: &ctr.LogConfig{},
-			ServiceBase: ServiceBase{Service: &config.Browser{Image: "test-browser", Port: endpoint.Port()}},
-			Environment: Environment{InDocker: true, SessionDeleteTimeout: time.Second, StartupTimeout: time.Second},
-		},
+		docker: docker,
 		slots: []*StartedService{
 			{Url: endpoint.JoinPath("old"), Container: &session.Container{ID: "old"}},
 			{Url: endpoint, Container: &session.Container{ID: "healthy"}},
@@ -57,7 +72,7 @@ func TestPoolRecoversAfterReadinessAndReplacementFail(t *testing.T) {
 	defer func() { cancel(); pool.repairs.Wait() }()
 	pool.idle <- 1
 	released := make(chan struct{})
-	err = pool.release(0, nil, func() { close(released) })
+	err := pool.release(0, nil, func() { close(released) })
 	require.ErrorContains(t, err, "waiting for WebDriver")
 	require.ErrorContains(t, err, "replace container old")
 	require.NoError(t, ctx.Err())
