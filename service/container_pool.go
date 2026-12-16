@@ -17,6 +17,8 @@ import (
 	"github.com/docker/docker/errdefs"
 )
 
+const DefaultScreenResolution = "1920x1080x24"
+
 // ContainerPool runs one configured WebDriver image in a fixed number of slots.
 type ContainerPool struct {
 	docker         *Docker
@@ -32,7 +34,7 @@ type ContainerPool struct {
 
 func StartContainerPool(parent context.Context, manager *DefaultManager, caps session.Caps, size int) (*ContainerPool, error) {
 	// Use Selenoid's default resolution because the pool starts before any session request.
-	caps.ScreenResolution = "1920x1080x24"
+	caps.ScreenResolution = DefaultScreenResolution
 	starter, ok := manager.Find(caps, 0)
 	docker, isDocker := starter.(*Docker)
 	if !ok || !isDocker || size < 1 {
@@ -260,7 +262,8 @@ type reusedSessionStart func() (*StartedService, error)
 func (start reusedSessionStart) StartWithCancel() (*StartedService, error) { return start() }
 
 func (p *ContainerPool) Find(caps session.Caps, requestID uint64) (Starter, bool) {
-	if !p.matchesBrowser(caps) || !p.acceptsContainerOptions(caps) {
+	matches, unsupported := p.CheckCapabilities(caps)
+	if !matches || len(unsupported) > 0 {
 		return nil, false
 	}
 
@@ -306,27 +309,32 @@ func (p *ContainerPool) matchesBrowser(caps session.Caps) bool {
 	return caps.BrowserName() == p.docker.Name && version != "" && strings.HasPrefix(p.docker.Version, version)
 }
 
-// The pool fixes the screen size and Docker settings at startup, with VNC disabled.
-// A session may request env entries that are already present in the browser config.
-func (p *ContainerPool) acceptsContainerOptions(caps session.Caps) bool {
-	if caps.ScreenResolution != p.docker.ScreenResolution || caps.VNC {
-		return false
+// CheckCapabilities distinguishes a missing browser from options that cannot
+// be changed once the container has started. Never include client values.
+func (p *ContainerPool) CheckCapabilities(caps session.Caps) (browserMatches bool, unsupported []string) {
+	if !p.matchesBrowser(caps) {
+		return false, nil
 	}
-	if caps.Skin != "" || caps.TimeZone != "" || caps.ContainerHostname != "" {
-		return false
+	reject := func(name string, incompatible bool) {
+		if incompatible {
+			unsupported = append(unsupported, name)
+		}
 	}
-	if len(caps.ApplicationContainers) > 0 || len(caps.AdditionalNetworks) > 0 ||
-		len(caps.HostsEntries) > 0 || len(caps.DNSServers) > 0 {
-		return false
-	}
+	reject("screenResolution", caps.ScreenResolution != p.docker.ScreenResolution)
+	reject("enableVNC", caps.VNC)
+	reject("skin", caps.Skin != "")
+	reject("timeZone", caps.TimeZone != "")
+	reject("containerHostname", caps.ContainerHostname != "")
+	reject("applicationContainers", len(caps.ApplicationContainers) > 0)
+	reject("additionalNetworks", len(caps.AdditionalNetworks) > 0)
+	reject("hostsEntries", len(caps.HostsEntries) > 0)
+	reject("dnsServers", len(caps.DNSServers) > 0)
 
 	for _, env := range caps.Env {
-		if strings.HasPrefix(env, "VERBOSE=") {
-			continue
-		}
-		if !slices.Contains(p.docker.Service.Env, env) {
-			return false
+		if !strings.HasPrefix(env, "VERBOSE=") && !slices.Contains(p.docker.Service.Env, env) {
+			unsupported = append(unsupported, "env")
+			break
 		}
 	}
-	return true
+	return true, unsupported
 }

@@ -36,7 +36,10 @@ const (
 	overrideVideoOutputDir = "OVERRIDE_VIDEO_OUTPUT_DIR"
 )
 
-var ErrVideoRecorderStart = errors.New("video recorder startup failed")
+var (
+	ErrBrowserContainerStart = errors.New("browser container startup failed")
+	ErrVideoRecorderStart    = errors.New("video recorder startup failed")
+)
 
 var ports = struct {
 	VNC, Devtools, Fileserver, Clipboard string
@@ -185,7 +188,7 @@ func (d *Docker) start(ctx context.Context, mode containerStartMode, ready func(
 		&hostConfig,
 		&network.NetworkingConfig{}, nil, "")
 	if err != nil {
-		return nil, fmt.Errorf("create container: %v", err)
+		return nil, fmt.Errorf("%w: create container: %w", ErrBrowserContainerStart, err)
 	}
 	browserContainerStartTime := time.Now()
 	browserContainerId := container.ID
@@ -202,7 +205,7 @@ func (d *Docker) start(ctx context.Context, mode containerStartMode, ready func(
 	log.Printf("[%d] [STARTING_CONTAINER] [%s] [%s]", requestId, image, browserContainerId)
 	err = cl.ContainerStart(ctx, browserContainerId, ctr.StartOptions{})
 	if err != nil {
-		return cleanupFailedStart(fmt.Errorf("start container: %w", err))
+		return cleanupFailedStart(fmt.Errorf("%w: start container: %w", ErrBrowserContainerStart, err))
 	}
 	log.Printf("[%d] [CONTAINER_STARTED] [%s] [%s] [%.2fs]", requestId, image, browserContainerId, info.SecondsSince(browserContainerStartTime))
 

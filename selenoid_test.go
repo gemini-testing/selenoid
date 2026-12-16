@@ -503,6 +503,11 @@ func TestSessionFailedAfterTwoTimeout(t *testing.T) {
 	resp, err := http.Post(With(srv.URL).Path("/wd/hub/session"), "", bytes.NewReader([]byte("{}")))
 	assert.NoError(t, err)
 	assert.Equal(t, resp.StatusCode, http.StatusInternalServerError)
+	assert.Equal(t, "WEBDRIVER_SESSION_TIMEOUT", resp.Header.Get("X-Selenoid-Error"))
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assert.NoError(t, err)
+	assert.Contains(t, string(body), "WebDriver did not respond to POST /session within 10ms.")
 
 	resp, err = http.Get(With(srv.URL).Path("/status"))
 	assert.NoError(t, err)
