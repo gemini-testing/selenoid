@@ -321,6 +321,9 @@ func (p *ContainerPool) acceptsContainerOptions(caps session.Caps) bool {
 	}
 
 	for _, env := range caps.Env {
+		if strings.HasPrefix(env, "VERBOSE=") {
+			continue
+		}
 		if !slices.Contains(p.docker.Service.Env, env) {
 			return false
 		}
