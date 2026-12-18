@@ -158,6 +158,9 @@ func (config *Config) Find(name string, version string) (*Browser, string, bool)
 			return nil, "", false
 		}
 	}
+	if b, ok := browser.Versions[version]; ok {
+		return b, version, true
+	}
 	for v, b := range browser.Versions {
 		if strings.HasPrefix(v, version) {
 			return b, v, true

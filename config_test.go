@@ -180,6 +180,27 @@ func TestConfigFindFoundByPrefix(t *testing.T) {
 	assert.Equal(t, v, "49.0")
 }
 
+func TestConfigFindPrefersExactVersionOverPrefix(t *testing.T) {
+	conf := config.NewConfig()
+	conf.Browsers["firefox"] = config.Versions{
+		Default: "49.0",
+		Versions: map[string]*config.Browser{
+			"49.0":     {Image: "regular"},
+			"49.0-alt": {Image: "alternative"},
+		},
+	}
+
+	// Go can visit the two map entries in a different order on each lookup.
+	for range 100 {
+		for _, version := range []string{"49.0", ""} {
+			browser, matched, ok := conf.Find("firefox", version)
+			assert.True(t, ok)
+			assert.Equal(t, "49.0", matched)
+			assert.Equal(t, "regular", browser.Image)
+		}
+	}
+}
+
 func TestConfigFindFoundByMatch(t *testing.T) {
 	confFile := configfile(`{"firefox":{"default":"49.0","versions":{"49.0":{}}}}`)
 	defer os.Remove(confFile)
